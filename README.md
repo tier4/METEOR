@@ -127,6 +127,54 @@ graph is standard ONNX operators with static shapes. The same weights family exi
   the full path is in [docs/KITSCENES.md](docs/KITSCENES.md). KITScenes is CC BY-NC, so **KITScenes
   fine-tuned weights are research-only and are not released**; the code is.
 
+### METEOR2 in two forms — Gather (GPU) and low-rank approximation (NPU), 6 s ego path, 3D occupancy
+
+The current METEOR2 line comes as **two forms of one network**. They differ only in the camera-to-BEV lift:
+
+| | Lift | Lift parameters | Target |
+|---|---|---|---|
+| **Gather form** | exact geometric lift: per-rig lookup tables (`Gather`) built from the camera calibration, ground grid at 0.4 m upsampled ×2 (`--gg-half 1`) | none | GPUs (Jetson Orin, data-centre) |
+| **NPU form** | learned block low-rank maps (`--lift-lr 1`; `vt_lr` for the view transform, `gvt_lr` for the ground projection), constant MatMul / Conv only | U / V per block-camera pair | accelerators without `Gather` |
+
+- **Same tensors, transplantable weights.** Every tensor of the Gather form (439 in the current
+  configuration) exists in the NPU form with the same shape; the NPU form only adds the lift maps. So a trained
+  NPU-form checkpoint becomes a Gather-form checkpoint by dropping the lift tensors
+  (`tools/meteor2/transplant_npu_to_gather.py`), followed by a short head-only fine-tune
+  (`METEOR_TRAIN_ONLY=<name prefixes>` trains only those parameters; all other BatchNorm layers stay in eval mode).
+- **6 s ego path.** A per-candidate kinematic head (`--ego-kin 12 --ego-kin-anchor 1 --ego-kin-npu 2
+  --ego-kin-bev 1`) extends each of the three 3 s hypotheses to 6 s (12 points at 0.5 s) with
+  Linear / ReLU / constant-MatMul operations only. It can take **route points** (6 points 5–50 m ahead along the
+  route, `--ego-kin-route 1`, `METEOR_ROUTE_PTS=1`); zeros mean "no route", and route dropout in training keeps
+  the head usable without one. `METEOR_KIN_STOP_GATE=0.3` switches a stopped ego (v0 < 0.3 m/s) to the plain
+  extension of the 3 s path. Targets: `tools/meteor2/make_ego_6s.py`.
+- **3D occupancy head.** `--occ-w 1.0 --occ-deep 1` adds the OCC head (±40 m, 0.4 m, 16 height bins,
+  10 classes) on the BEV feature; `--occ-gscale 0` trains it without changing any other output, and
+  `METEOR_OCC_CW="cls:weight,..."` sets class weights.
+- **Distillation options.** `--kd-box-ckpt / --kd-box-w` (far boxes) and `--kd-seg-ckpt / --kd-seg-w /
+  --kd-seg-tau` (BEV segmentation logits) keep perception while the trunk is fine-tuned.
+
+```bash
+# 6 s targets for the scenes of a list
+python3 tools/meteor2/make_ego_6s.py --root out/bevlane --list train.lst --list val.lst
+
+# NPU-form checkpoint -> Gather-form checkpoint, then fit only the ego heads under the exact lift
+python3 tools/meteor2/transplant_npu_to_gather.py --src npu_form.pt --dst gather_form.pt
+METEOR_TRAIN_ONLY=ego_,traj,rm_ METEOR_RMAP=1 METEOR_RMAP_HIST_ONLY=1 METEOR_EGO_EXT=1 METEOR_ROUTE_PTS=1 \
+  python3 -m torch.distributed.run --nproc_per_node=<gpus> bevlane/train_meteorite.py --init-ckpt gather_form.pt \
+  --gg-half 1 --route-map 1 --ego-kin 12 --ego-kin-anchor 1 --ego-kin-npu 2 --ego-kin-bev 1 --ego-kin-route 1 \
+  --occ-w 1.0 --occ-deep 1 --occ-gscale 0 <the remaining arguments of the checkpoint> --out out/ckpt_gather
+
+# 3 s / 6 s open-loop path error (route on; METEOR_ROUTE_EVAL_OFF=1 for no route) and OCC IoU
+METEOR_RMAP=1 METEOR_RMAP_HIST_ONLY=1 METEOR_EGO_EXT=1 METEOR_ROUTE_PTS=1 METEOR_KIN_REPLACE=1 METEOR_KIN_STOP_GATE=0.3 \
+  python3 tools/meteor2/eval_ego6.py gather=out/ckpt_gather/last.pt
+python3 tools/meteor2/probe_occ.py gather=out/ckpt_gather/last.pt
+```
+
+| Model | Vehicle AP | Pedestrian AP | BEV mIoU | OCC mIoU | 3 s ADE | 6 s ADE (route) | 6 s ADE (no route) |
+|---|---|---|---|---|---|---|---|
+| METEOR2, Gather form | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| METEOR2, NPU form | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+
 ### METEOR2 Nano — one front camera, the whole network on the accelerator
 
 METEOR2 Nano keeps the METEOR2 heads and training stack and shrinks the input to **one front camera

@@ -43,6 +43,29 @@ BEV_XF, BEV_XR, BEV_YH = 80.0, 80.0, 50.0    # same extents as METEOR (model.py)
 LIFT_RES = 0.4                   # lift grid 400 x 250 (0.4 m); lane head upsamples to 800 x 500
 LH, LW = int((BEV_XF + BEV_XR) / LIFT_RES), int(2 * BEV_YH / LIFT_RES)
 BLK = 10                         # block edge (cells) for the matmul view transform
+EGO_EXT = 0                      # 6 s ego path: number of points appended after the 3 s points (6 = 3.5..6.0 s). 0 = the plain 42-value ego output.
+                                 #   The first 42 values stay unchanged; K*EGO_EXT*2 values (extension points per candidate, ego frame [m]) are appended.
+TURN_CMD = 0                     # turn-indicator input (left, right) added to the hidden layer of ego_mlp (zero-initialised); net._cmd [B,2]
+EGO_FM = 0                       # experimental flow-matching path head (runs outside the NPU graph); shares the output slot with EGO_KIN
+EGO_KIN_ATT = 0                  # kinematic head + attention: 12 step queries (self-attention among the steps + cross-attention to 160 BEV tokens of the
+                                 #   planner's input feature map, 2 layers, width 128) add a zero-initialised residual to the accelerations / curvatures.
+EGO_KIN_BEV = 0                  # the 6 s head also reads a 16x10 grid of the planner's BEV feature map (Conv 1x1 + AveragePool + FC only)
+EGO_KIN_NPU = 0                  # anchored 6 s head with NPU-friendly operations only: the 3 s points are the candidates unchanged;
+                                 #   3.5..6.0 s = constant matrix x candidate (constant-velocity extension) + constant matrix x MLP output
+                                 #   (cumulative x / y residual). Linear / ReLU / MatMul with constants / Add / Concat only.
+EGO_KIN_PREV = 0                 # past frames for the kinematic head: 2D = size of [g(f-2)-g(f), g(f-5)-g(f)] (cached pooled planner features); self._gprev [B, 1+2D]
+EGO_KIN_RESCORE = 0              # anchored head also corrects the 3 candidate scores (the choice among the candidates is the largest lever); K values inserted before the kin block
+EGO_KIN_ANCHOR = 0               # kinematic head per CANDIDATE of the existing 3-mode head: step length and course of each candidate are the base
+                                 #   (3.5..6 s: last step repeated), the head adds an integrated acceleration / curvature residual (zero init = the candidate itself,
+                                 #   extended at constant velocity). Output: last 3 x 24 values. Reason: a single-mode head averages "stay" and "go".
+EGO_KIN_ROUTE = 0                # route points (6 points 5..50 m ahead along the route, bevlane/dataset.py route_pts) + presence flag: 13 extra inputs, appended LAST (after the anchor inputs)
+EGO_KIN_NAV = 0                  # turn instruction (side + distance to the turn, bevlane/dataset.py nav_cmd): 4 extra inputs of the kinematic head, net._nav [B,4]
+EGO_KIN_JOINT = 0                # 1: the kinematic head's gradient reaches the path features (hidden layer / BEV tokens not detached)
+EGO_KIN = 0                      # kinematic path head: acceleration + curvature per 0.5 s step, integrated with a unicycle model from the measured
+                                 #   speed v0 -> 12 points (0.5..6.0 s), appended as the LAST values of the ego output.
+                                 #   METEOR_KIN_REPLACE=1 (evaluation): the candidates' 3 s points (and the 6 s extension, if present) are overwritten by this path.
+EGO_EXT_HEAD = 1                 # head of the extension residual: 1 = one Linear from the ego_mlp hidden layer, 2 = dedicated MLP, 3 = + ego history and
+                                 #   acceleration, 4 = + a scene vector built from the model's own outputs
 # ground-IPM paint branch: 1/4 image features -> 0.2 m ground grid (= lane output
 # 800 x 500) by a baked per-rig nearest-pixel table, added into the lane head. Thin paint (laneline/stopline/crosswalk)
 # lives on the road plane, so the image row IS its distance; the column collapse of the lift throws that away.
@@ -61,6 +84,7 @@ CAMW_CLIP = 6.0
 # the ego head itself still gets the full gradient).
 EGO_GSCALE = 1.0
 OCC_GSCALE = 1.0   # gradient scale from the OCC head into the shared BEV feature (train --occ-gscale)
+OCC_DEEP = 0       # --occ-deep 1: two more 3x3 conv blocks in the OCC head as a residual branch (last BN weight zero: starts as the plain head)
 OCC_HEAD = 0       # 3D occupancy head (±40 m, 0.4 m, Z 16 x 10 classes) grafted onto a crop of the 0.4 m BEV feature (Conv only)
 OCC_Z, OCC_C = 16, 10
 YAW2 = 0           # ckpt trained with π-periodic box yaw (sin 2θ, cos 2θ) (graph unchanged; the inference adapter halves the angle)
@@ -71,6 +95,7 @@ BOX_GSCALE = 1.0   # gradient scale from the 3D box head into the shared BEV fea
 # channels (graph is Softmax + Conv + Add only, no Gather).
 PAINT_CLS = ()
 # HEAD_V2 = 1: function-preserving head upgrades (initial output identical to the baseline):
+PAINT_DET2D = 0    # 1: also paint the 2D detection probabilities into ctx (zero-initialised 1x1 conv)
 #   seg  : ResBlock(48) @0.4 m after lane[0] -> x2 -> new 0.2 m branch conv_bn(48->32)+ResBlock(32,d=2)+Conv3x3(32->9, zero-init) added to the baseline output
 #   paint: a linear residual block after the painting add (BN γ zero-init = identity)
 #   depth: ResBlock(hc) between conv_bn and the 1x1 (identity init)
@@ -78,6 +103,11 @@ PAINT_CLS = ()
 #   det  : use together with the existing DET_HEAD tower (--det-head 96)
 HEAD_V2 = 0
 RADAR_C = 0        # radar fusion: if > 0, the lidar input carries RADAR_C radar raster channels (bevlane/radar_bev.py) after its 4 LiDAR channels
+TL_IN = 0         # >0: size of an optional traffic-light vector [B, TL_IN] from an external recogniser, added through ONE bias-free,
+                  #   zero-initialised Linear: zeros in = exactly off, so the host switches it at run time. net._tl = tensor or None.
+KIN_STOP_GATE = float(os.environ.get("METEOR_KIN_STOP_GATE", "0"))   # stopped-ego switch of the NPU 6 s head (m/s; 0 = off = old behaviour); net.kin_stop_gate overrides
+TL_HEAD = 0       # 1: the TL_IN vector feeds the 6 s head input (appended last, zero-initialised columns) instead of the BEV feature
+DEPTH_CAM = 0     # 1: condition the depth head on the focal length (FiLM on log fx/W, log fy/H; zero-initialised)
 EGO_GAP = 0       # single-graph NPU export: ego/tl input is GlobalAveragePool (BC1) instead of a fixed 5x4 pool + Flatten (2560), so Gemm/Flatten become 1x1 Convs
 # "Simple is better for any NPU": no geometric table lookup (Gather); view transform and ground projection are learned
 # low-rank block maps (LIFT_LR=1). Operators: constant MatMul / Add / Concat / Reshape only. Only the camera assignment
@@ -105,19 +135,40 @@ LR_GEO_INIT = 0
 # Export only: LR_MERGE=1 folds the rectangle-restricted U·V into a single Conv1x1 (W = U@V [k, cells]) (for the exact
 #   geometric variant with rank = cells); LR_ROWS_ONLY=1 skips the column Slice/Reshape and slices rows (depth / image
 #   rows) only (2 nodes per pair; weights grow by zero-padding along columns).
+# Distance-tiered rank: blocks nearer than dist_m get that (higher) rank, the rest LR_RANK / GLR_RANK (rectangle-limited form only).
+LR_RANK_TIERS = ()               # ((dist_m, rank), ...) ascending by distance; view transform (vt_lr)
+GLR_RANK_TIERS = ()              # same for the ground projection (gvt_lr)
+
+
+def _parse_tiers(s):
+    return tuple(sorted((float(a), int(b)) for a, b in (t.split(":") for t in str(s or "").split(",") if t.strip())))
 LR_MERGE = 0
 LR_ROWS_ONLY = 0     # also affects training (full-width column range, U held as [pr*cols, r]) -> export is Slice(channel)+Conv1x1 only
 # LR_HCONV=1: input as [N, cols, rows, C] (one Transpose); per pair Slice(camera, cols, rows) -> Conv(kernel=(rows,1),
 #   in=cols, out=cells) computes the rectangle's linear sum. No per-pair Reshape (avoids hundreds of channel<->spatial
 #   Reshapes that some NPU compilers reject); weights equal the dense rectangle.
 LR_HCONV = 0
+HCONV_KMAX = 0       # export: >0 splits the tall-kernel Conv of LR_HCONV into pieces of at most this kernel height and adds the partial sums
+NPU_F3_FIX = 0       # export: write the F3 head with constant Mul instead of Concat(x,x,x) and without all-zero mask channels (same numerics)
+NPU_SPLIT_IN = 0     # export: >0 feeds the images as two inputs (first k cameras / the rest) for targets with an input-size limit
+NPU_ADD_ID = 0       # export: put a constant identity 1x1 Conv before the stand-alone Add of the BEV neck so that it fuses into a Conv (same numerics)
 LR_PRUNE = 1     # export (two-stage U/V): drop zero-contribution rank dims per pair and snap tiny weights to exact 0 (avoids always-constant activation channels that break per-channel quantisation)
 LR_MM4D = 0      # export only: build the lift input [N, U, D, C] directly with a 4D MatMul (dprob^T @ ctx^T, batch (N,U)), removing an extra Reshape/Transpose
 # GLR_HALF: build the ground projection at half resolution (0.4 m, 400x250) and upsample nearest x2
 #   (training: interpolate / NPU: ConvTranspose) back to 800x500. Dense exact blocks at 0.2 m need 209M weights
 #   (blk 25, 6,300 nodes) vs 140M (1,700 nodes) at 0.4 m.
 GLR_HALF = 0
-REF_RIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ref_rig_drs.npz")
+GLR_VPOOL = 1        # vertical average pooling of the paint features before the learned ground projection (1 = off)
+GG_HALF = 0          # Gather form: build the ground grid at 0.4 m (GH/2 x GW/2) and upsample nearest x2 to 0.2 m (1/4 of the Gather work and tables)
+
+
+def gg_grid():
+    """Ground grid of the Gather form (gh, gw, res): half resolution (0.4 m) with GG_HALF, otherwise GH x GW (0.2 m)."""
+    return (GH // 2, GW // 2, GIPM_RES * 2) if GG_HALF else (GH, GW, GIPM_RES)
+
+
+PROJ = "pinhole"     # camera projection of the lift: "pinhole" or "cyl" (cylindrical images: column = azimuth, row = elevation, depth = horizontal range)
+REF_RIG = os.environ.get("METEOR_REF_RIG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ref_rig_drs.npz")
 
 
 class _GradScale(torch.autograd.Function):
@@ -157,13 +208,23 @@ C_XF, C_XR, C_YH = 80.0, 80.0, 50.0       # canonical extents (same as METEOR)
 BEV_FRONT = 0
 
 
-def set_bev_front(on, xf=80.0, yh=25.6):
-    """Switch the internal BEV grid to the front sector (call before building the network). Rebuilds LH/LW/GH/GW."""
+def set_bev_front(on, xf=80.0, yh=25.6, xr=0.0):
+    """Switch the internal BEV grid to the front sector, optionally with xr metres behind (call before building the network). Rebuilds LH/LW/GH/GW."""
     global BEV_FRONT, BEV_XF, BEV_XR, BEV_YH, LH, LW, GH, GW
     BEV_FRONT = int(bool(on))
-    BEV_XF, BEV_XR, BEV_YH = (float(xf), 0.0, float(yh)) if BEV_FRONT else (C_XF, C_XR, C_YH)
+    BEV_XF, BEV_XR, BEV_YH = (float(xf), float(xr), float(yh)) if BEV_FRONT else (C_XF, C_XR, C_YH)
     LH, LW = int(round((BEV_XF + BEV_XR) / LIFT_RES)), int(round(2 * BEV_YH / LIFT_RES))
     GH, GW = int(round((BEV_XF + BEV_XR) / GIPM_RES)), int(round(2 * BEV_YH / GIPM_RES))
+
+
+def set_bev_range_from_args(a):
+    """Set the internal grid from ckpt / command-line args: bev_range "xf,xr,yh" [m] (e.g. 64,32,32) has priority, otherwise bev_front."""
+    r = str(a.get("bev_range") or "")
+    if r:
+        xf, xr, yh = (float(v) for v in r.split(","))
+        set_bev_front(1, xf, yh, xr)
+    else:
+        set_bev_front(int(a.get("bev_front") or 0))
 
 
 def _front_pad(t, fill=0.0):
@@ -261,9 +322,16 @@ def bake_taps(K, T_cam_ego, img_hw_of_K):
         pc = pts @ T_cam_ego[n].T                                # [G2,4] camera coords
         X, Y, Z = pc[:, 0], pc[:, 1], pc[:, 2]
         fx, cx = K[n, 0, 0] * sx, K[n, 0, 2] * sx
-        ok = Z > D_MIN
-        Zs = np.where(ok, Z, 1.0)
-        u_px = fx * X / Zs + cx                                  # pixel column in the 640-wide image
+        if PROJ == "cyl":
+            fy, cy = K[n, 1, 1] * sy, K[n, 1, 2] * sy
+            Zs = np.hypot(X, Z); ok = Zs > D_MIN; Zs = np.where(ok, Zs, 1.0)
+            u_px = fx * np.arctan2(X, Z) + cx
+            v_px = fy * Y / Zs + cy
+            ok &= (v_px >= 0) & (v_px < IMG_H)
+        else:
+            ok = Z > D_MIN
+            Zs = np.where(ok, Z, 1.0)
+            u_px = fx * X / Zs + cx                              # pixel column in the 640-wide image
         u = (u_px + 0.5) / FS - 0.5                              # continuous feature column
         b = (np.log(Zs) - log_lo) / step                         # continuous depth-bin index
         ok &= (u >= 0) & (u <= FW - 1) & (b >= 0) & (b <= D - 1)
@@ -283,8 +351,9 @@ def bake_taps(K, T_cam_ego, img_hw_of_K):
 
 
 def ground_cell_centres():
-    xs = BEV_XF - (np.arange(GH) + 0.5) * GIPM_RES
-    ys = BEV_YH - (np.arange(GW) + 0.5) * GIPM_RES
+    gh, gw, res = gg_grid()
+    xs = BEV_XF - (np.arange(gh) + 0.5) * res
+    ys = BEV_YH - (np.arange(gw) + 0.5) * res
     gx, gy = np.meshgrid(xs, ys, indexing="ij")
     return np.stack([gx, gy, np.zeros_like(gx), np.ones_like(gx)], -1).reshape(-1, 4)
 
@@ -297,14 +366,37 @@ def ground_pix(K, T_cam_ego, img_hw_of_K, pts):
     for n in range(K.shape[0]):
         pc = pts @ T_cam_ego[n].T
         X, Y, Z = pc[:, 0], pc[:, 1], pc[:, 2]
-        ok = Z > D_MIN
-        Zs = np.where(ok, Z, 1.0)
-        u = (K[n, 0, 0] * sx * X / Zs + K[n, 0, 2] * sx + 0.5) / 4 - 0.5
+        if PROJ == "cyl":
+            Zs = np.hypot(X, Z); ok = Zs > D_MIN; Zs = np.where(ok, Zs, 1.0)
+            u = (K[n, 0, 0] * sx * np.arctan2(X, Z) + K[n, 0, 2] * sx + 0.5) / 4 - 0.5
+        else:
+            ok = Z > D_MIN
+            Zs = np.where(ok, Z, 1.0)
+            u = (K[n, 0, 0] * sx * X / Zs + K[n, 0, 2] * sx + 0.5) / 4 - 0.5
         v = (K[n, 1, 1] * sy * Y / Zs + K[n, 1, 2] * sy + 0.5) / 4 - 0.5
         ui, vi = np.rint(u).astype(np.int64), np.rint(v).astype(np.int64)
         ok &= (ui >= 0) & (ui < W4) & (vi >= 0) & (vi < H4)
         out.append((vi, ui, ok))
     return out, H4, W4
+
+
+def rig_tables(K, T_cam_ego, img_hw_of_K, kmax_vt=0, kmax_g=0):
+    """Rig-generic model (view-transform tables as graph inputs): build the VTGather / GroundGather tables of one rig from K / T.
+    kmax_* > 0 pads the number of columns to that value (zero slots with weight 0, so that the engine input shape is the same for every rig).
+    Returns a dict: vt_idx int64 [LH*LW*kv], vt_wgt float32 [1, LH*LW, kv], g_idx int64 [GH*GW*kg], g_wgt float32 [1, GH*GW, kg]"""
+    vt = VTGather(bake_taps(K, T_cam_ego, img_hw_of_K)); out = {}
+    for name, mod, pad, k in (("vt", vt, N_CAM * D * FW, kmax_vt), ("g", GroundGather(K, T_cam_ego, img_hw_of_K) if GIPM else None, None, kmax_g)):
+        if mod is None:
+            continue
+        idx = mod.idx.view(-1, mod.kmax); wgt = mod.wgt[0]
+        if pad is None:
+            pad = N_CAM * mod.hw4[0] * mod.hw4[1]
+        if k:
+            assert mod.kmax <= k, f"{name}: this rig needs {mod.kmax} columns (> kmax {k})"
+            idx = torch.cat([idx, idx.new_full((idx.shape[0], k - mod.kmax), pad)], 1)
+            wgt = torch.cat([wgt, wgt.new_zeros(wgt.shape[0], k - mod.kmax)], 1)
+        out[f"{name}_idx"] = idx.reshape(-1).numpy().astype(np.int64); out[f"{name}_wgt"] = wgt[None].numpy().astype(np.float32)
+    return out
 
 
 class GroundGather(nn.Module):
@@ -313,7 +405,8 @@ class GroundGather(nn.Module):
     def __init__(self, K, T_cam_ego, img_hw_of_K):
         super().__init__()
         pix, H4, W4 = ground_pix(K, T_cam_ego, img_hw_of_K, ground_cell_centres())
-        G = GH * GW
+        self.ghw = gg_grid()[:2]
+        G = self.ghw[0] * self.ghw[1]
         cnt = np.zeros(G, np.int64)
         for _, _, ok in pix:
             cnt += ok
@@ -331,12 +424,14 @@ class GroundGather(nn.Module):
         self.register_buffer("wgt", torch.from_numpy(wgt)[None])
         self.kmax, self.hw4 = kmax, (H4, W4)
 
-    def forward(self, f4):                                       # f4 [N, C, H4, W4]
+    def forward(self, f4, idx=None, wgt=None):
+        idx = self.idx if idx is None else idx.reshape(-1); wgt = self.wgt if wgt is None else wgt
         C = f4.shape[1]
         flat = f4.permute(1, 0, 2, 3).reshape(C, -1)
         flat = torch.cat([flat, flat.new_zeros(C, 1)], 1)
-        g = flat.index_select(1, self.idx).view(C, GH * GW, self.kmax)
-        return (g * self.wgt).sum(-1).view(1, C, GH, GW)
+        gh, gw = gg_grid()[:2]
+        g = flat.index_select(1, idx).view(C, gh * gw, wgt.shape[-1])
+        return (g * wgt).sum(-1).view(1, C, gh, gw)
 
 
 # ----------------------------------------------------------------------------- view transforms
@@ -357,12 +452,13 @@ class VTGather(nn.Module):
         self.register_buffer("wgt", torch.from_numpy(wgt)[None])          # [1,G2,kmax]
         self.kmax = kmax
 
-    def forward(self, P):                                        # P [N, C, D*FW]
+    def forward(self, P, idx=None, wgt=None):
+        idx = self.idx if idx is None else idx.reshape(-1); wgt = self.wgt if wgt is None else wgt
         C = P.shape[1]                                           # C_P (+1: CAMW confidence channel)
         flat = P.permute(1, 0, 2).reshape(C, N_CAM * D * FW)
         flat = torch.cat([flat, flat.new_zeros(C, 1)], 1)        # pad slot
-        g = flat.index_select(1, self.idx).view(C, LH * LW, self.kmax)
-        bev = (g * self.wgt).sum(-1)
+        g = flat.index_select(1, idx).view(C, LH * LW, wgt.shape[-1])
+        bev = (g * wgt).sum(-1)
         return bev.view(1, C, LH, LW)
 
 
@@ -492,9 +588,22 @@ def ref_structures():
         cnt += ok
     for n, (vi, ui, ok) in enumerate(pix):
         for c in np.nonzero(ok)[0]:
-            g_cams[c].add(n); g_src[c].append((n, int(vi[c]), int(ui[c]), 1.0 / cnt[c]))      # (cam, v, u, w) same weights as the geometric GroundGather
-    ref_structures.last = (lift_src, g_src, H4, W4)
+            g_cams[c].add(n); g_src[c].append((n, int(vi[c]) // GLR_VPOOL, int(ui[c]), 1.0 / cnt[c]))
+    ref_structures.last = (lift_src, g_src, -(-H4 // GLR_VPOOL), W4)
     return lift_cams, g_cams
+
+
+def _hconv(xs, w):
+    """Tall-kernel Conv (input height = kernel height pr, output height 1). With HCONV_KMAX > 0 the kernel is split evenly along the height and the partial sums are added."""
+    K = w.shape[2]
+    if not HCONV_KMAX or K <= HCONV_KMAX:
+        return F.conv2d(xs, w)
+    y = None
+    for c in torch.arange(K).tensor_split(-(-K // HCONV_KMAX)):
+        lo, hi = int(c[0]), int(c[-1]) + 1
+        yk = F.conv2d(xs.narrow(2, lo, hi - lo), w[:, :, lo:hi].contiguous())
+        y = yk if y is None else y + yk
+    return y
 
 
 class BlockLowRank(nn.Module):
@@ -507,15 +616,26 @@ class BlockLowRank(nn.Module):
     ONNX: per camera MatMul (all U fused) -> Reshape -> batched MatMul (V) -> Add -> Concat -> Reshape. ~100 nodes;
     ~28M weights for the lift (rank 32 / blk 50), ~30M for the ground (rank 16 / blk 100)."""
 
-    def __init__(self, cell_cams, Gh, Gw, C, Kin, blk, rank, cell_src=None, rows=0, cols=0, margin=0.15):
+    def __init__(self, cell_cams, Gh, Gw, C, Kin, blk, rank, cell_src=None, rows=0, cols=0, margin=0.15, tiers=()):
         super().__init__()
         assert Gh % blk == 0 and Gw % blk == 0, (Gh, Gw, blk)
+        LR_RANK_TIERS = tuple(tiers)                               # local name shadows the module global on purpose (per-instance tiers)
         self.Gh, self.Gw, self.blk, self.C, self.rank = Gh, Gw, blk, C, rank
         self.nby, self.nbx = Gh // blk, Gw // blk
         self.cams = _block_cams(Gh, Gw, blk, cell_cams)
         self.cam_blocks = {n: [b for b, cs in enumerate(self.cams) if n in cs] for n in range(N_CAM)}
         self.rect = cell_src is not None
         self.rows, self.cols = rows, cols
+        self.pair_rank = {}                                        # (n, j) -> rank of that block-camera pair (LR_RANK_TIERS)
+        res_ = (BEV_XF + BEV_XR) / Gh
+        def _rank_of(b):
+            by_, bx_ = divmod(b, self.nbx)
+            d_ = math.hypot(BEV_XF - (by_ + 0.5) * blk * res_, BEV_YH - (bx_ + 0.5) * blk * res_)
+            for dm, rk in (LR_RANK_TIERS if self.rect else ()):
+                if d_ < dm:
+                    return min(max(rk, rank), blk * blk)
+            return rank
+        rmax = max([rank] + [min(max(rk, rank), blk * blk) for _, rk in LR_RANK_TIERS]) if self.rect else rank
         self.rects = {}                                            # (n, b) -> (r0, r1, c0, c1) reference rectangle (feature grid)
         self.U, self.V = nn.ParameterDict(), nn.ParameterDict()
         for n, bl in self.cam_blocks.items():
@@ -539,12 +659,13 @@ class BlockLowRank(nn.Module):
                         c0, c1 = 0, cols
                     self.rects[(n, b)] = (r0, r1, c0, c1)
                     k = (r1 - r0) * (c1 - c0)
-                    self.U[f"{n}_{j}"] = nn.Parameter(torch.randn(k, rank) / math.sqrt(k))
+                    rj = _rank_of(b); self.pair_rank[(n, j)] = rj
+                    self.U[f"{n}_{j}"] = nn.Parameter(torch.randn(k, rj) / math.sqrt(k))
                     if LR_GEO_INIT:
                         geo[j] = (ent, r0, c0, c1 - c0, k)
             else:
                 self.U[str(n)] = nn.Parameter(torch.randn(Kin, rank * kb) / math.sqrt(Kin))
-            self.V[str(n)] = nn.Parameter(torch.randn(kb, rank, blk * blk) / math.sqrt(rank))
+            self.V[str(n)] = nn.Parameter(torch.randn(kb, rmax, blk * blk) / math.sqrt(rank))   # rows beyond a pair's rank are unused
             if self.rect and LR_GEO_INIT:
                 # Truncated SVD of the geometric selection matrix S [k, blk*blk] (cell j <- (row, col) in the rectangle with
                 # weight w): U = Us*sqrt(s), V = sqrt(s)*Vh (U @ V ≈ S; distillation learns the residual). CPU, deterministic.
@@ -554,13 +675,13 @@ class BlockLowRank(nn.Module):
                         for (rw, cl, cell, w) in ent:
                             S[(rw - r0) * pc + (cl - c0), cell] += w
                         Us, sv, Vh = torch.linalg.svd(S, full_matrices=False)
-                        q = min(rank, sv.numel()); rt = sv[:q].sqrt()
+                        q = min(self.pair_rank[(n, j)], sv.numel()); rt = sv[:q].sqrt()
                         self.U[f"{n}_{j}"].zero_(); self.U[f"{n}_{j}"][:, :q] = (Us[:, :q] * rt).float()
                         self.V[str(n)][j].zero_(); self.V[str(n)][j, :q] = (rt[:, None] * Vh[:q]).float()
                         self.geo_loss = getattr(self, "geo_loss", 0.0) + float((sv[q:] ** 2).sum()); self.geo_tot = getattr(self, "geo_tot", 0.0) + float((sv ** 2).sum())
         self.n_params = sum(p.numel() for p in self.parameters())
         if self.rect and LR_GEO_INIT and getattr(self, "geo_tot", 0) > 0:
-            print(f"[lr] geometric SVD init: blk {blk} rank {rank} pairs {len(self.rects)} operator energy loss {self.geo_loss / self.geo_tot:.3f}", flush=True)
+            print(f"[lr] geometric SVD init: blk {blk} rank {rank} tiers {LR_RANK_TIERS if self.rect else ()} params {self.n_params/1e6:.1f}M pairs {len(self.rects)} operator energy loss {self.geo_loss / self.geo_tot:.3f}", flush=True)
 
     @torch.no_grad()
     def prepare_npu(self, in_scale=1.0):
@@ -578,13 +699,13 @@ class BlockLowRank(nn.Module):
                 if LR_ROWS_ONLY:
                     Uf = Uj.new_zeros(pr, cols, Uj.shape[1]); Uf[:, c0:c1] = Uj.view(pr, pc, -1); Uj = Uf.reshape(pr * cols, -1)
                 if LR_HCONV and (LR_MERGE or self.rank >= self.blk * self.blk):   # dense (exact geometric, rank = cells): Conv(kernel=(pr,1)) weight [cells, pc, pr, 1] (input [1, pc, pr, C])
-                    W = (Uj @ self.V[str(n)][j]).t().reshape(self.blk * self.blk, pr, Uj.shape[0] // pr).permute(0, 2, 1).unsqueeze(-1).contiguous()
+                    W = (Uj @ self.V[str(n)][j][:Uj.shape[1]]).t().reshape(self.blk * self.blk, pr, Uj.shape[0] // pr).permute(0, 2, 1).unsqueeze(-1).contiguous()
                     self.register_buffer(f"Wh_{n}_{j}", W, persistent=False)
                 elif LR_MERGE:                                                    # keep as Conv1x1 weight [cells, k, 1, 1] (no constant Transpose/Reshape copies during trace)
-                    W = (Uj @ self.V[str(n)][j]).t().reshape(self.blk * self.blk, Uj.shape[0], 1, 1).contiguous()
+                    W = (Uj @ self.V[str(n)][j][:Uj.shape[1]]).t().reshape(self.blk * self.blk, Uj.shape[0], 1, 1).contiguous()
                     self.register_buffer(f"Wm_{n}_{j}", W, persistent=False)
                 else:                                                             # two-stage U/V (Conv1x1 x2): prune ranks per pair, snap tiny weights to exact 0
-                    Vj = self.V[str(n)][j]                                        # [r, cells]
+                    Vj = self.V[str(n)][j][:Uj.shape[1]]                          # [r_j, cells]
                     if LR_PRUNE:
                         cu = Uj.abs().amax(0) * Vj.abs().amax(1)                  # upper bound of the contribution per rank dim
                         keep = cu > 1e-6 * float(cu.max())
@@ -632,9 +753,9 @@ class BlockLowRank(nn.Module):
                     r0, r1, c0, c1 = self.rects[(n, b)]
                     xs = Xf.narrow(0, n, 1).narrow(1, c0, c1 - c0).narrow(2, r0, r1 - r0)       # [1, pc, pr, C]
                     if hasattr(self, f"Wh_{n}_{j}"):
-                        y = F.conv2d(xs, getattr(self, f"Wh_{n}_{j}").to(Xf.dtype))         # dense: [1, blk*blk, 1, C]
+                        y = _hconv(xs, getattr(self, f"Wh_{n}_{j}").to(Xf.dtype))
                     else:                                                                   # two-stage low rank: Conv(kernel=(pr,1)) [1, r', 1, C] -> Conv1x1 [1, blk*blk, 1, C]
-                        y = F.conv2d(F.conv2d(xs, getattr(self, f"Uh_{n}_{j}").to(Xf.dtype)), getattr(self, f"Vm_{n}_{j}").to(Xf.dtype))
+                        y = F.conv2d(_hconv(xs, getattr(self, f"Uh_{n}_{j}").to(Xf.dtype)), getattr(self, f"Vm_{n}_{j}").to(Xf.dtype))
                     blocks[b] = y if blocks[b] is None else blocks[b] + y
             zero = Xf.new_zeros(1, blk * blk, 1, C)
             full = torch.cat([z if z is not None else zero for z in blocks], 1)
@@ -658,9 +779,9 @@ class BlockLowRank(nn.Module):
                         if getattr(self, "npu_ready", False):
                             Wu = getattr(self, f"Um_{n}_{j}").to(Xf.dtype)
                         else:
-                            Uj = (self.U[f"{n}_{j}"] * in_scale).to(Xf.dtype); Wu = Uj.t().reshape(r, Uj.shape[0], 1, 1)
+                            Uj = (self.U[f"{n}_{j}"] * in_scale).to(Xf.dtype); Wu = Uj.t().reshape(Uj.shape[1], Uj.shape[0], 1, 1)
                         h = F.conv2d(xs, Wu)                                              # [1, r', 1, C]
-                        Wv = getattr(self, f"Vm_{n}_{j}").to(Xf.dtype) if getattr(self, "npu_ready", False) else V[j].t().reshape(blk * blk, r, 1, 1)
+                        Wv = getattr(self, f"Vm_{n}_{j}").to(Xf.dtype) if getattr(self, "npu_ready", False) else V[j][:Wu.shape[0]].t().reshape(blk * blk, Wu.shape[0], 1, 1)
                         y = F.conv2d(h, Wv)                                               # [1, blk*blk, 1, C]
                     blocks[b] = y if blocks[b] is None else blocks[b] + y
             zero = Xf.new_zeros(1, blk * blk, 1, C)
@@ -739,10 +860,12 @@ class BlockLowRank(nn.Module):
         if self.rect:                                                               # rectangle-restricted (training path; X is 5D [B,N,C,rows,cols])
             blocks = [None] * nblk
             for n, bl in self.cam_blocks.items():
+                if not bl:
+                    continue
                 V = self.V[str(n)].to(X.dtype)
                 for j, b in enumerate(bl):
                     h = torch.matmul(self._rect_patch(X, n, b), self.U[f"{n}_{j}"].to(X.dtype))   # [B, C, r]
-                    y = torch.matmul(h, V[j])                                                      # [B, C, blk*blk]
+                    y = torch.matmul(h, V[j][:h.shape[-1]])                                        # [B, C, blk*blk] (pair rank = U's width)
                     blocks[b] = y if blocks[b] is None else blocks[b] + y
             zero = X.new_zeros(B, C, blk * blk)
             total = torch.stack([z if z is not None else zero for z in blocks], 1)                 # [B, nblk, C, blk*blk]
@@ -813,6 +936,11 @@ class METEORite(nn.Module):
             nn.init.zeros_(self.lat1.weight); nn.init.zeros_(self.lat1.bias)
         self.ctx = nn.Sequential(conv_bn(nc, hc), nn.Conv2d(hc, C_P, 1))
         self.depth = nn.Sequential(conv_bn(nc, hc), nn.Conv2d(hc, D, 1))
+        self.dcam = None
+        if DEPTH_CAM:
+            self.dcam = nn.Sequential(nn.Linear(2, 32), nn.ReLU(), nn.Linear(32, 2 * hc))
+            nn.init.zeros_(self.dcam[2].weight); nn.init.zeros_(self.dcam[2].bias)
+            self.register_buffer("dcam_gb", torch.zeros(max(N_CAM, 1), 2 * hc))
         self.seg2d = nn.Conv2d(nc, 21, 1)
         self.hm2d = nn.Conv2d(nc, 10, 1)
         self.reg2d = nn.Conv2d(nc, 4, 1)
@@ -830,12 +958,12 @@ class METEORite(nn.Module):
             lift_cams, g_cams = ref_structures()
             lift_src, g_src, H4, W4 = ref_structures.last
             if LR_RECT:
-                self.vt_lr = BlockLowRank(lift_cams, LH, LW, C_P, D * FW, LR_BLK, LR_RANK, cell_src=lift_src, rows=D, cols=FW, margin=LR_MARGIN)
+                self.vt_lr = BlockLowRank(lift_cams, LH, LW, C_P, D * FW, LR_BLK, LR_RANK, cell_src=lift_src, rows=D, cols=FW, margin=LR_MARGIN, tiers=LR_RANK_TIERS)
             else:
                 self.vt_lr = BlockLowRank(lift_cams, LH, LW, C_P, D * FW, LR_BLK, LR_RANK)
             if GIPM:
                 if LR_RECT:
-                    self.gvt_lr = BlockLowRank(g_cams, GH // (2 if GLR_HALF else 1), GW // (2 if GLR_HALF else 1), GIPM_C, H4 * W4, GLR_BLK, GLR_RANK, cell_src=g_src, rows=H4, cols=W4, margin=LR_MARGIN)
+                    self.gvt_lr = BlockLowRank(g_cams, GH // (2 if GLR_HALF else 1), GW // (2 if GLR_HALF else 1), GIPM_C, H4 * W4, GLR_BLK, GLR_RANK, cell_src=g_src, rows=H4, cols=W4, margin=LR_MARGIN, tiers=GLR_RANK_TIERS)
                 else:
                     assert not GLR_HALF, "GLR_HALF requires LR_RECT"
                     self.gvt_lr = BlockLowRank(g_cams, GH, GW, GIPM_C, H4 * W4, GLR_BLK, GLR_RANK)
@@ -851,6 +979,10 @@ class METEORite(nn.Module):
         if RADAR_C:
             self.radar_stem = nn.Conv2d(RADAR_C, C_P, 3, 1, 1, bias=False)
             nn.init.zeros_(self.radar_stem.weight)
+        self.tl_stem = None
+        if TL_IN and not TL_HEAD:
+            self.tl_stem = nn.Linear(TL_IN, C_P, bias=False)
+            nn.init.zeros_(self.tl_stem.weight)
         self.cam_w = CAMW
         self.paint_cls = tuple(PAINT_CLS)
         if self.paint_cls:
@@ -860,6 +992,9 @@ class METEORite(nn.Module):
             self.register_buffer("pp_mask", pm, persistent=False)
             if HEAD_V2:
                 self.pp_mix = identity_init(ResBlockLin(C_P))
+        if PAINT_DET2D:
+            self.pp_det = nn.Conv2d(10, C_P, 1)
+            nn.init.zeros_(self.pp_det.weight); nn.init.zeros_(self.pp_det.bias)
         if CAMW:
             assert vt == "gather" or taps is None, "CAMW supports only the gather view transform"
             self.camw = nn.Conv2d(C_P, 1, 1)                     # prime [C,D,U] -> confidence logit [1,D,U]
@@ -928,10 +1063,20 @@ class METEORite(nn.Module):
             self.occ_stem = conv_bn(BCF, 128)
             self.occ_head = nn.Conv2d(128, OCC_Z * OCC_C, 1)
             nn.init.zeros_(self.occ_head.weight); nn.init.zeros_(self.occ_head.bias)
+            self.occ_mid = None
+            if OCC_DEEP:
+                self.occ_mid = nn.Sequential(conv_bn(128, 128), nn.Conv2d(128, 128, 3, 1, 1, bias=False), nn.BatchNorm2d(128))
+                nn.init.zeros_(self.occ_mid[2].weight)
+            self.occ_mid2 = None
+            if OCC_DEEP >= 2:
+                self.occ_mid2 = nn.Sequential(ResBlock(128), ResBlock(128))
+                for rb in self.occ_mid2:
+                    nn.init.zeros_(rb.b[1].weight)
         # planner: from L1, two stride-2 convs, fixed-kernel average pool -> 5x4 -> MLP
         pool = (nn.Sequential(nn.AvgPool2d((5, 4), (5, 4)), nn.AvgPool2d(2, 2)) if (conv1x1 or LIFT_LR) else nn.AvgPool2d((10, 8), (10, 8)))
         if BEV_FRONT:                                    # front grid 200x128 -> L1 100x64 -> /4 = 25x16 -> 5x4 (MLP input size unchanged)
-            pool = nn.AvgPool2d((5, 4), (5, 4))
+            assert (LH // 8) % 5 == 0 and (LW // 8) % 4 == 0, f"the internal grid {LH}x{LW} cannot be averaged to 5x4"
+            pool = nn.AvgPool2d((LH // 8 // 5, LW // 8 // 4), (LH // 8 // 5, LW // 8 // 4))
         self.ego_stem = nn.Sequential(conv_bn(BC1, BC1, s=2), conv_bn(BC1, BC1, s=2), pool)
         self.ego_mlp = nn.Sequential(nn.Linear(BC1 * 5 * 4 + 1, 256), nn.ReLU(inplace=True), nn.Linear(256, 42))
         self.ego_acc = False                 # current acceleration (CAN-like, /3) as an extra ego_mlp input (enable_ego_acc)
@@ -941,6 +1086,57 @@ class METEORite(nn.Module):
             self.ego_stem = nn.Sequential(conv_bn(BC1, BC1, s=2), conv_bn(BC1, BC1, s=2), nn.AdaptiveAvgPool2d(1))
             self.ego_mlp = nn.Sequential(nn.Linear(BC1 + 1, 256), nn.ReLU(inplace=True), nn.Linear(256, 42))
             self.tl = nn.Linear(BC1, 4)
+        self.cmd_emb = None
+        if TURN_CMD:
+            self.cmd_emb = nn.Linear(2, self.ego_mlp[0].out_features, bias=False); nn.init.zeros_(self.cmd_emb.weight)
+        self.ego_ext = None
+        if EGO_EXT:
+            if EGO_EXT_HEAD in (2, 3, 4):                   # 3 + ego-motion history (4 s: speed, accel, yaw rate, curvature) and the causal current acceleration, fed DIRECTLY
+                from bevlane.dataset import RMAP_HIST_DIM as _HD
+                self.ego_ext_aux = (_HD + 1) if EGO_EXT_HEAD in (3, 4) else 0
+                self.ego_ext_scene = 364 if EGO_EXT_HEAD == 4 else 0
+                self.ego_ext = nn.Sequential(nn.Linear(self.ego_mlp[0].in_features + self.ego_mlp[0].out_features + self.ego_ext_aux + self.ego_ext_scene, 512), nn.ReLU(inplace=True),
+                                             nn.Linear(512, 256), nn.ReLU(inplace=True), nn.Linear(256, 3 * EGO_EXT * 2))
+                nn.init.zeros_(self.ego_ext[-1].weight); nn.init.zeros_(self.ego_ext[-1].bias)
+            else:
+                self.ego_ext = nn.Linear(self.ego_mlp[0].out_features, 3 * EGO_EXT * 2)
+                nn.init.zeros_(self.ego_ext.weight); nn.init.zeros_(self.ego_ext.bias)
+        self.ego_fm = None
+        if EGO_FM:
+            assert not EGO_KIN, "EGO_FM and EGO_KIN share the output slot"
+            from bevlane.dataset import RMAP_HIST_DIM as _HDF
+            self.ego_fm_aux = _HDF + 1; self.ego_fm_n = EGO_FM
+            _ci = self.ego_mlp[0].in_features + self.ego_mlp[0].out_features + self.ego_fm_aux
+            self.ego_fm_ctx = nn.Sequential(nn.Linear(_ci, 512), nn.ReLU(inplace=True), nn.Linear(512, 256))
+            self.ego_fm = nn.Sequential(nn.Linear(256 + 2 * EGO_FM + 32, 512), nn.SiLU(), nn.Linear(512, 512), nn.SiLU(), nn.Linear(512, 512), nn.SiLU(), nn.Linear(512, 2 * EGO_FM))
+            self.register_buffer("ego_fm_freq", torch.logspace(0, 2, 16).view(1, 16), persistent=False)
+        self.ego_kin = None
+        if EGO_KIN:                                      # inputs: ego_mlp input, its hidden layer (detached), ego history, causal acceleration; zero init = constant velocity, straight
+            from bevlane.dataset import RMAP_HIST_DIM as _HDK
+            self.ego_kin_aux = _HDK + 1
+            self.ego_kin_nav = 4 if EGO_KIN_NAV else 0; self.ego_kin_joint = bool(EGO_KIN_JOINT)
+            self.ego_kin_anchor = 13 if EGO_KIN_ANCHOR else 0
+            self.ego_kin_route = 13 if (EGO_KIN_ROUTE and EGO_KIN_ANCHOR) else 0
+            self.ego_kin_tl = TL_IN if (TL_HEAD and EGO_KIN_ANCHOR) else 0
+            self.ego_kin_prev = 129 if EGO_KIN_PREV else 0
+            if EGO_KIN_PREV:                             # name starts with "ego_kin" so that METEOR_TRAIN_ONLY=ego_kin trains it
+                self.ego_kin_prevproj = nn.Sequential(nn.Linear(EGO_KIN_PREV, 256), nn.ReLU(inplace=True), nn.Linear(256, 128), nn.ReLU(inplace=True))
+            self.ego_kin_bev = 256 if EGO_KIN_BEV else 0
+            if EGO_KIN_BEV:                              # names start with "ego_kin" so that METEOR_TRAIN_ONLY=ego_kin trains them
+                self.ego_kin_bevtok = nn.Conv2d(BC1, 16, 1)
+                self.ego_kin_bevproj = nn.Sequential(nn.Linear(16 * 160, 512), nn.ReLU(inplace=True), nn.Linear(512, 256), nn.ReLU(inplace=True))
+            self.ego_kin = nn.Sequential(nn.Linear(self.ego_mlp[0].in_features + self.ego_mlp[0].out_features + self.ego_kin_aux + self.ego_kin_nav + self.ego_kin_prev + self.ego_kin_anchor + self.ego_kin_bev + self.ego_kin_route + self.ego_kin_tl, 512), nn.ReLU(inplace=True),
+                                         nn.Linear(512, 256), nn.ReLU(inplace=True), nn.Linear(256, 2 * EGO_KIN + 2))
+            nn.init.zeros_(self.ego_kin[-1].weight); nn.init.zeros_(self.ego_kin[-1].bias)
+            self.ego_kin_att = None
+            if EGO_KIN_ATT:                              # names start with "ego_kin" so that METEOR_TRAIN_ONLY=ego_kin trains them
+                _d = 128
+                self.ego_kin_att = nn.ModuleDict(dict(
+                    tok=nn.Conv2d(BC1, _d, 1), ctx=nn.Linear(self.ego_kin[0].in_features, _d),
+                    dec=nn.ModuleList([nn.TransformerDecoderLayer(_d, 4, 256, dropout=0.0, batch_first=True, norm_first=True) for _ in range(2)]),
+                    out=nn.Linear(_d, 2)))
+                self.ego_kin_q = nn.Parameter(torch.randn(EGO_KIN, _d) * 0.02); self.ego_kin_pos = nn.Parameter(torch.randn(160, _d) * 0.02)
+                nn.init.zeros_(self.ego_kin_att["out"].weight); nn.init.zeros_(self.ego_kin_att["out"].bias)
         self.register_buffer("mean", torch.tensor(IMG_MEAN).view(1, 3, 1, 1) / torch.tensor(IMG_STD).view(1, 3, 1, 1))
         self.register_buffer("scale", 1.0 / (255.0 * torch.tensor(IMG_STD).view(1, 3, 1, 1)))
 
@@ -986,10 +1182,194 @@ class METEORite(nn.Module):
     def _ego_out(self, g, v0, acc, B):
         x = self._ego_in(g, v0, acc, B)
         h_ = getattr(self, "_rm_hist", None) if getattr(self, "route_map", False) else None
-        if h_ is None:
-            return self.ego_mlp(x)
-        h = self.ego_mlp[0](x) + self.rm_hist_mlp(h_.to(x.dtype))
-        return self.ego_mlp[2](self.ego_mlp[1](h))
+        h = self.ego_mlp[0](x)
+        if h_ is not None:
+            h = h + self.rm_hist_mlp(h_.to(x.dtype))
+        c_ = getattr(self, "_cmd", None)
+        if getattr(self, "cmd_emb", None) is not None and c_ is not None:
+            h = h + self.cmd_emb(c_.to(h.dtype))
+        hid = self.ego_mlp[1](h)
+        a_ = acc if acc is not None else getattr(self, "_acc", None)
+        return self._ego_fm_cat(self._ego_kin_cat(self._ego_ext_cat(self.ego_mlp[2](hid), hid, x, hist=h_, acc=a_), hid, x, v0, hist=h_, acc=a_), hid, x, v0, hist=h_, acc=a_)
+
+    # ---- flow-matching path head (experiment) ----
+    @staticmethod
+    def fm_encode(wp, v0):
+        """wp [B, n, 2] (0.5 s points, ego frame), v0 [B] -> x [B, n, 2]: ((step length / 0.5 s) - v0) / 3, course / 0.5 (course kept from the previous step when the step is < 5 cm)."""
+        d = torch.diff(torch.cat([torch.zeros_like(wp[:, :1]), wp], 1), dim=1); sl = d.norm(dim=-1)
+        c = torch.atan2(d[..., 1], d[..., 0]); cs = []
+        prev = torch.zeros_like(c[:, 0])
+        for k in range(c.shape[1]):
+            prev = torch.where(sl[:, k] > 0.05, c[:, k], prev); cs.append(prev)
+        return torch.stack([(sl / 0.5 - v0.view(-1, 1)) / 3.0, torch.stack(cs, 1) / 0.5], 2)
+
+    @staticmethod
+    def fm_decode(x, v0):
+        sl = F.relu(v0.view(-1, 1) + 3.0 * x[..., 0]) * 0.5; c = 0.5 * x[..., 1]
+        return torch.stack([torch.cumsum(sl * torch.cos(c), 1), torch.cumsum(sl * torch.sin(c), 1)], 2)
+
+    def fm_velocity(self, ctx, xt, t):
+        """ctx [B, 256], xt [B, n, 2], t [B, 1] in [0, 1] (0 = noise, 1 = data) -> predicted (x - noise) [B, n, 2]."""
+        a = t.float() * self.ego_fm_freq * 2 * math.pi
+        te = torch.cat([torch.sin(a), torch.cos(a)], 1)
+        with torch.autocast("cuda", enabled=False):                             # called inside (sampling) and outside (loss) autocast: always float32
+            return self.ego_fm(torch.cat([ctx.float(), xt.flatten(1).float(), te.float()], 1)).view(xt.shape)
+
+    def _ego_fm_cat(self, ego, hid, x, v0, hist=None, acc=None):
+        if getattr(self, "ego_fm", None) is None:
+            return ego
+        B = ego.shape[0]; n = self.ego_fm_n; na = self.ego_fm_aux
+        hh = hist.reshape(B, -1).to(x.dtype) if hist is not None else x.new_zeros(B, na - 1)
+        aa = (acc.reshape(B, 1).to(x.dtype) / 3.0) if acc is not None else x.new_zeros(B, 1)
+        ctx = self.ego_fm_ctx(torch.cat([x.reshape(B, -1), hid.detach(), hh, aa], 1))
+        self._fm_ctx, self._fm_v0 = ctx, v0.reshape(B).float().clamp(min=0)
+        if self.training:                                                       # the loss is computed by the training script from _fm_ctx (ego_fm_loss)
+            return torch.cat([ego, ego.new_zeros(B, 2 * n)], 1)
+        steps = int(os.environ.get("METEOR_FM_STEPS", "10")); g = torch.Generator(device="cpu").manual_seed(int(os.environ.get("METEOR_FM_SEED", "43")))
+        xt = torch.randn(B, n, 2, generator=g).to(ego.device) * float(os.environ.get("METEOR_FM_TEMP", "1.0"))
+        for i in range(steps):
+            xt = xt + self.fm_velocity(ctx, xt, torch.full((B, 1), i / steps, device=ego.device)) / steps
+        kin = self.fm_decode(xt, self._fm_v0).to(ego.dtype)
+        if os.environ.get("METEOR_KIN_REPLACE", "0") == "1":
+            ego = ego.clone(); ego[:, :36] = kin[:, :6].reshape(B, 1, 12).expand(B, 3, 12).reshape(B, 36)
+            if ego.shape[1] >= 42 + 36 and n >= 12:
+                ego[:, 42:78] = kin[:, 6:12].reshape(B, 1, 12).expand(B, 3, 12).reshape(B, 36)
+        return torch.cat([ego, kin.reshape(B, 2 * n)], 1)
+
+    def _ego_kin_cat(self, ego, hid, x, v0, hist=None, acc=None):
+        """Kinematic head: [B, 2n+2] = n accelerations (x 1 m/s2), n curvatures (x 0.03 1/m), initial heading (x 0.02 rad), speed correction (x 0.5 m/s)
+        -> unicycle integration at 0.5 s from v0 (speed never negative) -> [B, n, 2] appended. A stopped vehicle with zero acceleration gives a path of zeros."""
+        if getattr(self, "ego_kin", None) is None:
+            return ego
+        B = ego.shape[0]; n = (self.ego_kin[-1].out_features - 2) // 2; na = self.ego_kin_aux
+        hh = hist.reshape(B, -1).to(x.dtype) if hist is not None else x.new_zeros(B, na - 1)
+        aa = (acc.reshape(B, 1).to(x.dtype) / 3.0) if acc is not None else x.new_zeros(B, 1)
+        jn = getattr(self, "ego_kin_joint", False)
+        xin = torch.cat([x.reshape(B, -1), hid if jn else hid.detach(), hh, aa], 1)
+        if getattr(self, "ego_kin_nav", 0):
+            nv = getattr(self, "_nav", None)
+            xin = torch.cat([xin, nv.reshape(B, 4).to(xin.dtype) if nv is not None else xin.new_zeros(B, 4)], 1)
+        if getattr(self, "ego_kin_prev", 0):
+            gp = getattr(self, "_gprev", None)
+            if gp is not None:
+                gp = gp.reshape(B, -1).to(xin.dtype); xin = torch.cat([xin, self.ego_kin_prevproj(gp[:, 1:]) * gp[:, :1], gp[:, :1]], 1)
+            else:
+                xin = torch.cat([xin, xin.new_zeros(B, 129)], 1)
+        if getattr(self, "ego_kin_bev", 0):
+            ft_ = getattr(self, "_ego_feat", None)
+            if ft_ is not None and ft_.shape[0] == B:
+                tk = F.adaptive_avg_pool2d(self.ego_kin_bevtok((ft_ if jn else ft_.detach()).to(xin.dtype)), (16, 10)).flatten(1)
+                xin = torch.cat([xin, self.ego_kin_bevproj(tk)], 1)
+            else:
+                xin = torch.cat([xin, xin.new_zeros(B, 256)], 1)
+        if getattr(self, "ego_kin_anchor", 0):
+            K = 3; cand = ego[:, :12 * K].float().view(B, K, 6, 2).detach(); sc = ego[:, 12 * K:12 * K + K].float().detach()
+            seg = torch.diff(torch.cat([cand.new_zeros(B, K, 1, 2), cand], 2), dim=2); sl = seg.norm(dim=-1); th0 = torch.atan2(seg[..., 1], seg[..., 0])
+            ths, prev = [], torch.zeros_like(sl[..., 0])
+            for i in range(6):                                   # course of a step shorter than 2 cm = the previous one
+                prev = torch.where(sl[..., i] > 0.02, th0[..., i], prev); ths.append(prev)
+            thb = torch.stack(ths, -1)
+            sb = torch.cat([sl, sl[..., 5:6].expand(-1, -1, n - 6)], 2); thb = torch.cat([thb, thb[..., 5:6].expand(-1, -1, n - 6)], 2)
+            xk = torch.cat([xin.unsqueeze(1).expand(B, K, -1), (cand.reshape(B, K, 12) / 10.0).to(xin.dtype), sc.unsqueeze(-1).to(xin.dtype)], 2)
+            if getattr(self, "ego_kin_route", 0):
+                rt = getattr(self, "_route", None)
+                rt = rt.reshape(B, 13).to(xin.dtype) if rt is not None and rt.shape[0] == B else xin.new_zeros(B, 13)
+                xk = torch.cat([xk, rt.unsqueeze(1).expand(B, K, -1)], 2)
+            if getattr(self, "ego_kin_tl", 0):
+                tl_ = getattr(self, "_tl", None)
+                tl_ = tl_.reshape(B, self.ego_kin_tl).to(xin.dtype) if tl_ is not None and tl_.shape[0] == B else xin.new_zeros(B, self.ego_kin_tl)
+                xk = torch.cat([xk, tl_.unsqueeze(1).expand(B, K, -1)], 2)
+            o = self.ego_kin(xk).float()                                                        # [B, K, 2n+2]: acceleration / curvature residuals
+            if EGO_KIN_NPU and n == 12:
+                if getattr(self, "_kin_npu_A", None) is None or self._kin_npu_A.device != o.device:
+                    A = torch.zeros(12, 12); Tm = torch.zeros(12, 12)       # row = input index, column = output index (x1,y1,...,x6,y6 of 3.5..6.0 s)
+                    for j in range(6):
+                        for c in range(2):
+                            A[10 + c, 2 * j + c] += 1.0 + (j + 1); A[8 + c, 2 * j + c] -= (j + 1)      # p6 + (j+1) (p6 - p5)
+                            for i in range(j + 1):
+                                Tm[6 * c + i, 2 * j + c] = 0.25                                         # cumulative residual, 0.25 m per unit and step
+                    self._kin_npu_A, self._kin_npu_T = A.to(o.device), Tm.to(o.device)
+                far = cand.reshape(B, K, 12) @ self._kin_npu_A + o[..., :12] @ self._kin_npu_T
+                _sg = float(getattr(self, "kin_stop_gate", KIN_STOP_GATE))
+                if _sg > 0:
+                    _g = (v0.reshape(B, 1, 1).float() >= _sg).to(far.dtype)
+                    far = cand.reshape(B, K, 12) @ self._kin_npu_A + _g * (o[..., :12] @ self._kin_npu_T)
+                kin = torch.cat([cand, far.view(B, K, 6, 2)], 2).to(ego.dtype)
+                rs = (sc + o[..., 2 * n]).to(ego.dtype) if EGO_KIN_RESCORE else None
+                if os.environ.get("METEOR_KIN_REPLACE", "0") == "1" and ego.shape[1] >= 42 + 12 * K:
+                    ego = ego.clone(); ego[:, 42:42 + 12 * K] = kin[:, :, 6:12].reshape(B, 12 * K)
+                return torch.cat([ego] + ([rs] if rs is not None else []) + [kin.reshape(B, K * 2 * n)], 1)
+            s = F.relu(sb + 0.25 * torch.cumsum(o[..., :n], 2))                                 # 1 m/s2 kept for one step = 0.25 m more per step
+            th = thb + torch.cumsum(0.03 * o[..., n:2 * n] * s, 2)
+            kin = torch.stack([torch.cumsum(s * torch.cos(th), 2), torch.cumsum(s * torch.sin(th), 2)], 3).to(ego.dtype)   # [B, K, n, 2]
+            rs = (sc + o[..., 2 * n]).to(ego.dtype) if EGO_KIN_RESCORE else None           # corrected scores (zero init = the existing scores)
+            if os.environ.get("METEOR_KIN_REPLACE", "0") == "1":
+                ego = ego.clone(); ego[:, :12 * K] = kin[:, :, :6].reshape(B, 12 * K)
+                if rs is not None: ego[:, 12 * K:12 * K + K] = rs
+                if ego.shape[1] >= 42 + 12 * K and n >= 12:
+                    ego[:, 42:42 + 12 * K] = kin[:, :, 6:12].reshape(B, 12 * K)
+            return torch.cat([ego] + ([rs] if rs is not None else []) + [kin.reshape(B, K * 2 * n)], 1)
+        o = self.ego_kin(xin).float()
+        ft = getattr(self, "_ego_feat", None)
+        if getattr(self, "ego_kin_att", None) is not None and ft is not None:
+            A = self.ego_kin_att
+            tok = F.adaptive_avg_pool2d(A["tok"]((ft if jn else ft.detach()).to(xin.dtype)), (16, 10)).flatten(2).transpose(1, 2) + self.ego_kin_pos.to(xin.dtype)
+            q = self.ego_kin_q.to(xin.dtype).unsqueeze(0) + A["ctx"](xin).unsqueeze(1)
+            for lyr in A["dec"]:
+                q = lyr(q, tok)
+            r = A["out"](q).float()                                                            # [B, n, 2] residual (acceleration, curvature)
+            o = torch.cat([o[:, :n] + r[..., 0], o[:, n:2 * n] + r[..., 1], o[:, 2 * n:]], 1)
+        dt = 0.5
+        vs = v0.reshape(B, 1).float().clamp(min=0)
+        v_start = F.relu(vs + 0.5 * o[:, 2 * n + 1:2 * n + 2] * (vs > 0.3).float())          # the speed correction is off for a stopped vehicle
+        v = F.relu(v_start + torch.cumsum(o[:, :n] * dt, 1))                                  # speed at the end of each step
+        vp = torch.cat([v_start, v[:, :-1]], 1); s = 0.5 * (vp + v) * dt                      # distance of each step
+        dth = 0.03 * o[:, n:2 * n] * s                                                        # heading change = curvature x distance (no turn without motion)
+        th = 0.02 * o[:, 2 * n:2 * n + 1] + torch.cumsum(dth, 1) - 0.5 * dth                  # heading at the middle of each step
+        kin = torch.stack([torch.cumsum(s * torch.cos(th), 1), torch.cumsum(s * torch.sin(th), 1)], 2).to(ego.dtype)
+        if os.environ.get("METEOR_KIN_REPLACE", "0") == "1":
+            ego = ego.clone(); ego[:, :36] = kin[:, :6].reshape(B, 1, 12).expand(B, 3, 12).reshape(B, 36)
+            if ego.shape[1] >= 42 + 36 and n >= 12:
+                ego[:, 42:78] = kin[:, 6:12].reshape(B, 1, 12).expand(B, 3, 12).reshape(B, 36)
+        return torch.cat([ego, kin.reshape(B, 2 * n)], 1)
+
+    def _ego_ext_cat(self, ego, hid, x=None, hist=None, acc=None):
+        """ego [B,42] + hidden layer [B,256] -> [B, 42 + 3*EGO_EXT*2]. Extension point j (1..EGO_EXT) = wp[5] + j*(wp[5]-wp[4]) + residual.
+        The points up to 3 s are detached (the extension loss does not move them directly; it still reaches the shared hidden layer).
+        Returns ego unchanged when there is no ego_ext."""
+        if getattr(self, "ego_ext", None) is None:
+            return ego
+        mlp = isinstance(self.ego_ext, nn.Sequential)
+        B, n = ego.shape[0], (self.ego_ext[-1] if mlp else self.ego_ext).out_features // 6
+        wp = ego[:, :36].reshape(B, 3, 6, 2).detach()
+        last, step = wp[:, :, 5:6], wp[:, :, 5:6] - wp[:, :, 4:5]
+        j = torch.arange(1, n + 1, device=ego.device, dtype=ego.dtype).view(1, 1, n, 1)
+        if mlp:
+            parts = [x.reshape(B, -1), hid.detach()]
+            na = int(getattr(self, "ego_ext_aux", 0) or 0)
+            if na:                                                    # EGO_EXT_HEAD 3: history [B, na-1] + current acceleration / 3 (zeros when absent)
+                hh = hist.reshape(B, -1).to(x.dtype) if hist is not None else x.new_zeros(B, na - 1)
+                aa = (acc.reshape(B, 1).to(x.dtype) / 3.0) if acc is not None else x.new_zeros(B, 1)
+                parts += [hh, aa]
+            ns = int(getattr(self, "ego_ext_scene", 0) or 0)
+            if ns:                                                    # EGO_EXT_HEAD 4: scene vector (zeros when absent, e.g. export path)
+                sc = getattr(self, "_ext_scene", None)
+                parts.append(sc.reshape(B, -1).to(x.dtype) if sc is not None else x.new_zeros(B, ns))
+            res = self.ego_ext(torch.cat(parts, 1))
+        else:
+            res = self.ego_ext(hid)
+        ext = last + step * j + res.reshape(B, 3, n, 2).to(ego.dtype)
+        return torch.cat([ego, ext.reshape(B, 3 * n * 2)], 1)
+
+    @staticmethod
+    def _ext_scene_vec(tl, hm, st, rk):
+        """EGO_EXT_HEAD 4: [B, 364] from detached outputs on the canonical 0.4 m grid [B, C, 400, 250] (row 0 = 80 m ahead, col 125 = y 0).
+        Forward half (rows 0..199 = 80..0 m), cols 113..136 (y +4.8..-4.8 m) -> max-pool to 40 x 3 (2 m x 3.2 m cells)."""
+        with torch.no_grad():
+            H, W = hm.shape[-2:]; c = W // 2; w = int(round(4.8 / (160.0 / H)))
+            maps = torch.cat([hm.float().sigmoid().amax(1, keepdim=True), st.float().sigmoid(), rk.float().sigmoid()], 1)[:, :, :H // 2, c - w:c + w]
+            prof = F.adaptive_max_pool2d(maps, (40, 3)).flatten(1)
+            return torch.cat([tl.float().softmax(1), prof], 1)
 
     def _ego_in(self, g, v0, acc, B):
         parts = [g, v0.view(B, 1).to(g.dtype)]
@@ -1016,27 +1396,41 @@ class METEORite(nn.Module):
         r_ = getattr(self, "_rm_ras", None) if getattr(self, "route_map", False) else None
         if r_ is not None:                                       # map / route raster (zero-initialised additive branch)
             bev = bev + F.interpolate(self.rm_ras_stem(r_.to(bev.dtype)), size=bev.shape[-2:], mode="bilinear", align_corners=False)
+        t_ = getattr(self, "_tl", None) if getattr(self, "tl_stem", None) is not None else None
+        if t_ is not None:
+            bev = bev + self.tl_stem(t_.to(bev.dtype))[:, :, None, None]
         if self.bev2:
             if lidar is not None:                                # LiDAR raster stays at 0.4 m -> x2 after the stem
                 bev = bev + self._up2(self._sensor_stem(lidar))
             l0 = self.e0(bev); l1 = self.e1(l0); l2 = self.e2(l1)
             m4 = self.f4(l1 + self._up2(self.lat21(l2)))
             m2 = self.f2(l0 + self._up2(self.lat42(m4)))
+            self._ego_feat = l2      # kinematic head with attention reads the planner's input feature map
             return (m2, m4), self.ego_stem(l2).flatten(1)
         if lidar is not None:
             bev = bev + self._sensor_stem(lidar)
         l0 = self.b0(bev)
         l1 = self.b1(l0)
-        m = self.fuse(l0 + self._up2(self.up_lat(l1)))
+        if NPU_ADD_ID:
+            c_ = int(l0.shape[1])
+            eye = torch.from_numpy(np.eye(c_, dtype=np.float32)).view(c_, c_, 1, 1).to(l0.device, l0.dtype)
+            m = self.fuse(F.conv2d(l0, eye) + self._up2(self.up_lat(l1)))
+        else:
+            m = self.fuse(l0 + self._up2(self.up_lat(l1)))
         self._fused_bev = m          # F3 refiner: expose the fused BEV (BCF=96 ch) (no effect on training or export)
+        pl_ = getattr(self, "polar", None)
+        if pl_ is not None and getattr(pl_, "pad", 0) > 0:
+            s_ = pl_.U // l1.shape[-1]
+            l1 = l1[..., pl_.pad // s_: (pl_.pad + pl_.U0) // s_]
+        self._ego_feat = l1
         self._l1 = l1                # polar export (EGO_GAP): use the 4D ego_stem output without a Flatten
         g = self.ego_stem(l1).flatten(1)
         return m, g
 
-    def _paint(self, ctx, s2, last_axis=False):
+    def _paint(self, ctx, s2, last_axis=False, f=None):
         """PointPainting: ctx + Conv1x1(selected classes of softmax(seg2d)). s2 = seg2d logits (pass detached).
         last_axis: for export. NPUs often restrict Softmax to the last axis (npu_lint) -> transpose and take it on the
-        last axis (identical numerics)."""
+        last axis (identical numerics). f: image feature, used only by the optional 2D-detection painting (PAINT_DET2D)."""
         if not self.paint_cls:
             return ctx
         s2f = s2 if s2.dtype == torch.float32 else s2.float()                  # no Cast when already float32 (simpler NPU graph)
@@ -1047,13 +1441,22 @@ class METEORite(nn.Module):
         if pr.dtype != ctx.dtype:
             pr = pr.to(ctx.dtype)
         w_ = self.pp_seg.weight * self.pp_mask
+        if getattr(self, "pp_det", None) is not None and f is not None:
+            ctx = ctx + self.pp_det(torch.sigmoid(self.hm2d(f).detach().float()).to(ctx.dtype))
         out = ctx + F.conv2d(pr, w_ if w_.dtype == ctx.dtype else w_.to(ctx.dtype), self.pp_seg.bias if self.pp_seg.bias.dtype == ctx.dtype else self.pp_seg.bias.to(ctx.dtype))
         return self.pp_mix(out) if self.head_v2 else out
 
-    def _depth(self, f):
-        if not self.head_v2:
-            return self.depth(f)
-        return self.depth[1](self.depth_x(self.depth[0](f)))
+    def _depth(self, f, gb=None):
+        if gb is None and self.dcam is not None and f.shape[0] == self.dcam_gb.shape[0]:
+            gb = self.dcam_gb
+        if gb is None:
+            if not self.head_v2:
+                return self.depth(f)
+            return self.depth[1](self.depth_x(self.depth[0](f)))
+        h = self.depth[0](f)
+        g, b = gb.to(h.dtype).chunk(2, dim=1)
+        h = h * (1 + g[:, :, None, None]) + b[:, :, None, None]
+        return self.depth[1](self.depth_x(h) if self.head_v2 else h)
 
     def _outs(self, m, gfeat=None):
         """(lane, hm, reg, stationary, risk, traj); m is the first return value of _heads."""
@@ -1072,10 +1475,15 @@ class METEORite(nn.Module):
         if self.bev2:
             m = m[1] if isinstance(m, (tuple, list)) else m
         r0 = int(round((BEV_XF - 40.0) / 0.4)); c0 = int(round((BEV_YH - 40.0) / 0.4))
-        x = m[:, :, r0:r0 + 200, c0:c0 + 200]
+        x = m if BEV_FRONT else m[:, :, r0:r0 + 200, c0:c0 + 200]
         if self.training and OCC_GSCALE != 1.0:      # gradient scale from OCC into the shared BEV (0 = train the head only, other tasks unaffected)
             x = _GradScale.apply(x, OCC_GSCALE)
-        return self.occ_head(self.occ_stem(x))
+        x = self.occ_stem(x)
+        if getattr(self, 'occ_mid', None) is not None:
+            x = F.relu(x + self.occ_mid(x))
+        if getattr(self, 'occ_mid2', None) is not None:
+            x = self.occ_mid2(x)
+        return self.occ_head(x)
 
     def _det(self, m):
         if self.training and BOX_GSCALE != 1.0:
@@ -1114,16 +1522,27 @@ class METEORite(nn.Module):
         X, Y, Z = pc[:, 0], pc[:, 1], pc[:, 2]
         Kf = K.reshape(BN, 3, 3).float()
         sx, sy = IMG_W / w0, IMG_H / h0
-        Zs = torch.where(Z > D_MIN, Z, torch.ones_like(Z))
-        u = ((Kf[:, 0, 0:1] * sx) * X / Zs + Kf[:, 0, 2:3] * sx + 0.5) / 4 - 0.5
+        if PROJ == "cyl":
+            X, Y, Z = X.float(), Y.float(), Z.float()
+            rho = torch.sqrt(X * X + Z * Z); front = rho > D_MIN
+            Zs = torch.where(front, rho, torch.ones_like(rho))
+            u = ((Kf[:, 0, 0:1] * sx) * torch.atan2(X, Z) + Kf[:, 0, 2:3] * sx + 0.5) / 4 - 0.5
+        else:
+            front = Z > D_MIN
+            Zs = torch.where(front, Z, torch.ones_like(Z))
+            u = ((Kf[:, 0, 0:1] * sx) * X / Zs + Kf[:, 0, 2:3] * sx + 0.5) / 4 - 0.5
         v = ((Kf[:, 1, 1:2] * sy) * Y / Zs + Kf[:, 1, 2:3] * sy + 0.5) / 4 - 0.5
         ui, vi = torch.round(u), torch.round(v)
-        ok = ((Z > D_MIN) & (ui >= 0) & (ui < W4) & (vi >= 0) & (vi < H4)).float()
+        ok = (front & (ui >= 0) & (ui < W4) & (vi >= 0) & (vi < H4)).float()
         grid = torch.stack([ui / (W4 - 1) * 2 - 1, vi / (H4 - 1) * 2 - 1], -1).view(BN, G, 1, 2)
         vals = F.grid_sample(s4.float(), grid, mode="nearest", align_corners=True)[..., 0] * ok.unsqueeze(1)
         num = vals.view(B, N, C, G).sum(1)
         den = ok.view(B, N, 1, G).sum(1).clamp(min=1.0)
-        return (num / den).view(B, C, GH, GW).to(s4.dtype)
+        gh, gw = gg_grid()[:2]
+        g = (num / den).view(B, C, gh, gw).to(s4.dtype)
+        if GG_HALF:
+            g = F.interpolate(g, scale_factor=2, mode="nearest")
+        return g
 
     def forward_geo(self, imgs, K, T_cam_ego, v0, lidar=None, acc=None):
         """Training / eval forward with per-sample geometry (the exact dense path; the baked
@@ -1150,8 +1569,16 @@ class METEORite(nn.Module):
         if self.head_v2:
             f = self.f_x(f)
         s2 = self.seg2d(f)
-        ctx = self._paint(self.ctx(f), s2.detach())
-        dlog = _ablate_depth(self._depth(f))                                      # [BN,D,V,U]
+        ctx = self._paint(self.ctx(f), s2.detach(), f=f)
+        gb = None
+        if self.dcam is not None:
+            Kf = K.view(B * N, 3, 3).float()
+            cam = torch.stack([torch.log(Kf[:, 0, 0] / w0), torch.log(Kf[:, 1, 1] / h0)], 1)
+            gb = self.dcam(cam)
+            if N == self.dcam_gb.shape[0]:
+                with torch.no_grad():
+                    self.dcam_gb.copy_(gb.view(B, N, -1)[0].detach())
+        dlog = _ablate_depth(self._depth(f, gb))                                  # [BN,D,V,U]
         dprob = dlog.float().softmax(1)
         # prime map: per-column depth-weighted vertical collapse (geometry-free)
         prime = torch.matmul(ctx.float().permute(0, 3, 1, 2), dprob.permute(0, 3, 2, 1))  # [BN,U,C,V]x[BN,U,V,D]
@@ -1178,11 +1605,22 @@ class METEORite(nn.Module):
         sx = IMG_W / w0
         fx = (K.view(B * N, 3, 3)[:, 0, 0] * sx).unsqueeze(1)
         cx = (K.view(B * N, 3, 3)[:, 0, 2] * sx).unsqueeze(1)
-        Zs = Z.clamp(min=D_MIN)
-        u = ((fx * X / Zs + cx) + 0.5) / FS - 0.5                  # feature column
+        if PROJ == "cyl":
+            Y = pc[:, 1]; sy = IMG_H / h0
+            fy = (K.view(B * N, 3, 3)[:, 1, 1] * sy).unsqueeze(1)
+            cy = (K.view(B * N, 3, 3)[:, 1, 2] * sy).unsqueeze(1)
+            X, Y, Z = X.float(), Y.float(), Z.float()
+            rho = torch.sqrt(X * X + Z * Z); Zs = rho.clamp(min=D_MIN)
+            u = ((fx * torch.atan2(X, Z) + cx) + 0.5) / FS - 0.5
+            v_px = fy * Y / Zs + cy
+            front = (rho > D_MIN) & (v_px >= 0) & (v_px < IMG_H)
+        else:
+            Zs = Z.clamp(min=D_MIN)
+            u = ((fx * X / Zs + cx) + 0.5) / FS - 0.5              # feature column
+            front = Z > D_MIN
         import math as _m
         b = (Zs.log() - _m.log(D_MIN)) / ((_m.log(D_MAX) - _m.log(D_MIN)) / (D - 1))
-        valid = ((Z > D_MIN) & (u >= 0) & (u <= FW - 1) & (b >= 0) & (b <= D - 1)).float()
+        valid = (front & (u >= 0) & (u <= FW - 1) & (b >= 0) & (b <= D - 1)).float()
         grid = torch.stack([u / (FW - 1) * 2 - 1, b / (D - 1) * 2 - 1], -1).view(B * N, G2, 1, 2)
         # at 0.2 m (BEV2) BN*C*G2 exceeds 2^31 and cuDNN returns NOT_SUPPORTED -> split per sample
         if self.cam_w:
@@ -1215,6 +1653,8 @@ class METEORite(nn.Module):
             gfeat = g_h
         if self.gipm and self.lift_lr:
             pf = self.paint(s4)
+            if GLR_VPOOL > 1:
+                pf = F.avg_pool2d(pf, (GLR_VPOOL, 1), ceil_mode=True)
             g_lr = self.gvt_lr(pf.view(B, N, GIPM_C, *pf.shape[-2:]) if self.gvt_lr.rect else pf.view(B, N, GIPM_C, -1))
             if GLR_HALF:
                 g_lr = F.interpolate(g_lr, scale_factor=2, mode="nearest")
@@ -1227,8 +1667,11 @@ class METEORite(nn.Module):
         here: head outputs are resampled to the Cartesian grid with grid_sample."""
         m, g = self._heads(bev, lidar=lidar)
         ge = _GradScale.apply(g, EGO_GSCALE) if (self.training and EGO_GSCALE != 1.0) else g
-        ego = self._ego_out(ge, v0, acc, B)
         lane, hm, reg, st, rk, tj = self._outs(m, gfeat)
+        if int(getattr(self, "ego_ext_scene", 0) or 0):          # head 4: the 6-s head sees the detection / traffic-light outputs (polar / BEV_FRONT grids not supported)
+            assert self.polar is None and not BEV_FRONT, "ego-ext-head 4: canonical grid only"
+            self._ext_scene = self._ext_scene_vec(self.tl(g), hm, st, rk)
+        ego = self._ego_out(ge, v0, acc, B)
         if self.polar is not None:                                  # polar -> Cartesian (lane on the 0.2 m grid, others 0.4 m); lane outside the FOV = background
             bg = torch.full((lane.shape[1],), -20.0, device=lane.device); bg[0] = 20.0
             pg = getattr(self, "_pgeo", None)
@@ -1252,7 +1695,7 @@ class METEORite(nn.Module):
             lane[:, 0] = torch.where(lane[:, 0] == -20.0, torch.full_like(lane[:, 0], 20.0), lane[:, 0])   # outside the grid = background (no stripe artefacts in demos; loss / eval ignore it via the front mask)
             st, rk, tj = _front_pad(st, -20.0), _front_pad(rk, -20.0), _front_pad(tj, 0.0)   # risk is a logit (avoid a p=0.5 band)
             if self.rowband is None and self.polar is None:         # row-band / polar lift distillation (bev_lr/bev_geo, g_lr/g_geo) uses the internal grid in the loss
-                extra = {k: v for k, v in extra.items() if k not in ("bev_lr", "bev_geo", "g_lr", "g_geo", "occ")} if extra else extra
+                extra = {k: v for k, v in extra.items() if k not in ("bev_lr", "bev_geo", "g_lr", "g_geo")} if extra else extra
         return {**extra, "lane": lane, "hm": hm, "reg": reg,
                 "stationary": st, "risk": rk, "traj": tj,
                 "ego": ego, "tl": self.tl(g),
@@ -1278,12 +1721,16 @@ class METEORite(nn.Module):
         self.register_buffer("stem_w_npu", w.contiguous(), persistent=False)
         self.register_buffer("stem_b_npu", b.contiguous(), persistent=False)
 
-    def _forward_npu(self, imgs, v0, acc=None):                                   # acc [1,1]: causal acceleration m/s^2 (only when the F3 --extra acc variant is bundled)
+    def _forward_npu(self, imgs, v0, acc=None, hist=None, imgs_b=None):
         """Strict-NPU export (NPU_MODE="npu"). imgs uint8 [N,3,H,W] (normalisation folded into the stem), v0 [1,1].
-        Tensors of rank <= 4 only; MatMul only as 3D bmm (prime) and 2D FC (ego/tl); low-rank layers as Conv1x1."""
+        Tensors of rank <= 4 only; MatMul only as 3D bmm (prime) and 2D FC (ego/tl); low-rank layers as Conv1x1.
+        acc [1,1]: causal acceleration (only with the F3 --extra acc variant); hist: ego history of the route / map variant;
+        imgs_b: second image input with NPU_SPLIT_IN."""
         assert self.lift_lr and not self.cam_w and self.prime == "matmul"
         N = N_CAM
         x = imgs.float() if imgs.dtype != torch.float32 else imgs
+        if imgs_b is not None:
+            x = torch.cat([x, imgs_b.float() if imgs_b.dtype != torch.float32 else imgs_b], 0)
         if not hasattr(self, "stem_w_npu"):
             self.prepare_npu()
         c0 = self.stem[0]
@@ -1306,7 +1753,7 @@ class METEORite(nn.Module):
         if self.head_v2:
             f = self.f_x(f)
         s2 = self.seg2d(f)
-        ctx = self._paint(self.ctx(f), s2, last_axis=False)                     # Softmax dim=1
+        ctx = self._paint(self.ctx(f), s2, last_axis=False, f=f)                # Softmax dim=1
         dlog = _ablate_depth(self._depth(f))                                                    # [N, D, V, U]
         dprob = dlog.softmax(1)                                                  # dim=1
         Vh, U = FH, FW
@@ -1327,11 +1774,21 @@ class METEORite(nn.Module):
         bev = self.vt_lr.forward_npu(Xl, D * U, C_P, in_scale=(self.fs / 8.0))    # [1, C, LH, LW]
         m, g = self._heads(bev)
         e_in = self._ego_in(g, v0, None, 1)
-        ego = self._lin(F.relu(self._lin(e_in, self.ego_mlp[0])), self.ego_mlp[2])
+        h0 = self._lin(e_in, self.ego_mlp[0])
+        if getattr(self, "route_map", False):
+            if hist is None:
+                hist = torch.zeros(1, self.rm_hist_mlp[0].in_features, device=v0.device, dtype=torch.float32)
+            h0 = h0 + self._lin(F.relu(self._lin(hist.to(h0.dtype), self.rm_hist_mlp[0])), self.rm_hist_mlp[2])
+        ego = self._lin(F.relu(h0), self.ego_mlp[2])
+        if getattr(self, "ego_ext", None) is not None:
+            ego = self._ego_ext_cat(ego.reshape(1, -1), F.relu(h0).reshape(1, -1), e_in)
+        self._ego_hid = F.relu(h0)
         tl_out = self._lin(g, self.tl)
         gfeat = None
         if self.gipm:
             pf = self.paint(s4)                                                  # [N, GC, H4, W4]
+            if GLR_VPOOL > 1:
+                pf = F.avg_pool2d(pf, (GLR_VPOOL, 1), ceil_mode=True)
             H4, W4 = pf.shape[-2:]
             if LR_HCONV:                                                         # [N, W4(cols), H4(rows), GC]
                 Xg = pf.permute(0, 3, 2, 1)
@@ -1358,6 +1815,26 @@ class METEORite(nn.Module):
                 # raw inputs (acc m/s^2, brk 0/1): apply the train_f3.ext_of normalisation [1/3, 1] as a constant Mul
                 esc = torch.from_numpy(np.array([1.0 / 3.0, 1.0][:f3.extra], np.float32)).view(1, f3.extra, 1, 1).to(v0.device)
             gf = f3.trunk(F.avg_pool2d(m, self._f3_poolk))                     # AveragePool(k) -> Conv x3 (BN) -> GlobalAveragePool [1, 256, 1, 1]
+            if NPU_F3_FIX:
+                L2 = self.ego_mlp[2]
+                z = F.conv2d(self._ego_hid.reshape(1, -1, 1, 1), L2.weight[:36].reshape(36, -1, 1, 1).contiguous(), L2.bias[:36].contiguous())   # [1,36,1,1]
+                _j = np.arange(36)
+                _em = np.zeros((3, 36, 1, 1), np.float32); _em[_j // 12, _j] = 1.0
+                _es = np.zeros((12, 36, 1, 1), np.float32); _es[_j % 12, _j] = 1.0
+                emask = torch.from_numpy(_em).to(v0.device); esel = torch.from_numpy(_es).to(v0.device)
+                cand = F.conv2d(z * emask, esel)                               # [3,12,1,1]
+                dev, dt = v0.device, torch.float32
+                g3 = gf * torch.ones(3, gf.shape[1], 1, 1, device=dev, dtype=dt)
+                v3 = v0.reshape(1, 1, 1, 1) * torch.full((3, 1, 1, 1), 0.1, device=dev, dtype=dt)
+                parts = [g3, cand, v3]
+                if f3.extra:
+                    parts.append(acc.reshape(1, f3.extra, 1, 1) * esc.expand(3, f3.extra, 1, 1).contiguous())
+                h = f3.mlp[:-1](torch.cat(parts, 1))
+                W4, b4 = f3.mlp[-1].weight, f3.mlp[-1].bias
+                assert float(f3.mask[0, :2].abs().sum()) == 0 and bool((f3.mask[0, 2:] == 1).all())
+                r10 = F.conv2d(h, W4[2:].contiguous(), b4[2:].contiguous())
+                outs = outs + (torch.cat([cand[:, :2], cand[:, 2:] + f3.bound * torch.tanh(r10)], 1).reshape(1, 36),)
+                return outs
             cand = ego[:, :36].reshape(3, 12, 1, 1)                            # Slice + Reshape (candidates as batch 3)
             g3 = torch.cat([gf, gf, gf], 0)                                    # avoids Expand
             v3 = torch.cat([v0.reshape(1, 1, 1, 1)] * 3, 0) * 0.1
@@ -1368,11 +1845,11 @@ class METEORite(nn.Module):
                 outs = outs + (f3.mlp_res(g3, cand, v3).reshape(1, 36),)
         return outs
 
-    def forward(self, imgs, v0, lidar=None, acc=None):
+    def forward(self, imgs, v0, lidar=None, acc=None, hist=None, imgs_b=None, vt_idx=None, vt_wgt=None, g_idx=None, g_wgt=None):
         # Cast FIRST: TensorRT rejects uint8 intermediate tensors (a Reshape on the raw uint8 input fails to parse)
         ih, iw = IN_HW or (IMG_H, IMG_W)
         if NPU_MODE == "npu":
-            return self._forward_npu(imgs, v0, acc)
+            return self._forward_npu(imgs, v0, acc, hist, imgs_b)
         if LR_CONV1X1 and self.lift_lr and (ih, iw) == (IMG_H, IMG_W):
             # conv1x1 mode: fold normalisation (x*scale - mean) into the first conv (no broadcast Sub needed).
             # Only the zero-padded border differs slightly (padding pixels become 0 instead of the -mean equivalent).
@@ -1405,7 +1882,7 @@ class METEORite(nn.Module):
         if self.head_v2:
             f = self.f_x(f)
         s2 = self.seg2d(f)
-        ctx = self._paint(self.ctx(f), s2, last_axis=True)                       # [N,C,V,U]
+        ctx = self._paint(self.ctx(f), s2, last_axis=True, f=f)                  # [N,C,V,U]
         dlog = _ablate_depth(self._depth(f))                                                    # [N,D,V,U]
         if self.polar is not None:                                               # polar BEV: no view transform; outputs on the polar grid (lane [9,2D,2U], others [.,D,U]); the fixed remap to Cartesian runs on the host
             assert N_CAM == 1 and not self.cam_w and not self.lift_lr
@@ -1446,10 +1923,10 @@ class METEORite(nn.Module):
             s = self.vt(torch.cat([P * E, E], 1))                                # [1,C+1,LH,LW]
             bev = s[:, :C_P] / (s[:, C_P:] + 1e-6)                               # cells no camera sees: 0/1e-6 = 0
         elif self.lift_lr:
-            Xl = P.view(1, N_CAM, C_P, D * FW)
+            Xl = P.view(1, N_CAM, C_P, D, FW) if (self.vt_lr.rect and not LR_CONV1X1) else P.view(1, N_CAM, C_P, D * FW)
             bev = self.vt_lr.forward_conv1x1(Xl) if LR_CONV1X1 else self.vt_lr(Xl)      # learned low-rank map (no Gather)
         else:
-            bev = self.vt(P)                                                     # [1,C,400,250]
+            bev = self.vt(P, vt_idx, vt_wgt) if vt_idx is not None else self.vt(P)
         m, g = self._heads(bev, lidar=lidar)
         if self.lift_lr:
             e_in = self._ego_in(g, v0, None, 1)
@@ -1458,12 +1935,17 @@ class METEORite(nn.Module):
         else:
             ego = self.ego_mlp(self._ego_in(g, v0, None, 1)); tl_out = self.tl(g)
         if self.gipm and self.lift_lr:
-            Xg = self.paint(s4).view(1, N_CAM, GIPM_C, -1)
+            _p4 = self.paint(s4)
+            if GLR_VPOOL > 1:
+                _p4 = F.avg_pool2d(_p4, (GLR_VPOOL, 1), ceil_mode=True)
+            Xg = _p4.view(1, N_CAM, GIPM_C, *_p4.shape[-2:]) if (self.gvt_lr.rect and not LR_CONV1X1) else _p4.view(1, N_CAM, GIPM_C, -1)
             gfeat = self.gvt_lr.forward_conv1x1(Xg) if LR_CONV1X1 else self.gvt_lr(Xg)
             if GLR_HALF:
                 gfeat = self._up2(gfeat)
         else:
-            gfeat = self.gvt(self.paint(s4)) if self.gipm else None
+            gfeat = (self.gvt(self.paint(s4), g_idx, g_wgt) if g_idx is not None else self.gvt(self.paint(s4))) if self.gipm else None
+            if GG_HALF and gfeat is not None:
+                gfeat = self._up2(gfeat)
         outs = (*self._outs(m, gfeat),
                 ego, tl_out,
                 dprob.permute(0, 3, 2, 1).reshape(1, N_CAM, D, FH, FW),
@@ -1485,17 +1967,64 @@ def export(net, path, opset=17, with_lidar=False):
     else:
         imgs = torch.zeros(1, N_CAM, 3, *(IN_HW or (IMG_H, IMG_W)), dtype=torch.float32 if net.float_input else torch.uint8)
         v0 = torch.zeros(1)
-    args = (imgs, v0) + ((torch.zeros(1, 4 + RADAR_C, *DET_HW),) if with_lidar else ())   # 4 LiDAR + RADAR_C radar channels
+    _lz = torch.zeros(1, 4 + RADAR_C, *DET_HW)
+    args = (imgs, v0) + (((_front_crop(_lz).contiguous() if BEV_FRONT else _lz),) if with_lidar else ())
     names = ["imgs", "v0"] + (["lidar_bev"] if with_lidar else [])
-    f3 = getattr(net, "f3_npu", None)
+    f3 = getattr(net, "f3_npu", None); kw = {}
     if f3 is not None and getattr(f3, "extra", 0):                              # F3 acc variant: third input "acc" [1,1] (causal acceleration m/s^2) / acc,brk variant "accbrk" [1,2] (acc, brk 0/1)
-        E = int(f3.extra); nm = "acc" if E == 1 else "accbrk"
-        args = args + ({"acc": torch.zeros(1, E)},); names = names + [nm]
+        E = int(f3.extra); kw["acc"] = torch.zeros(1, E); names = names + ["acc" if E == 1 else "accbrk"]
+    if NPU_MODE == "npu" and getattr(net, "route_map", False):
+        kw["hist"] = torch.zeros(1, net.rm_hist_mlp[0].in_features); names = names + ["ego_hist"]
+    if NPU_MODE == "npu" and NPU_SPLIT_IN:
+        args = (imgs[:NPU_SPLIT_IN],) + args[1:]; kw["imgs_b"] = imgs[NPU_SPLIT_IN:]
+        names = ["imgs_a"] + names[1:] + ["imgs_b"]
+    gi = getattr(net, "_geom_inputs", None)
+    if gi:
+        for k_, v_ in gi.items():
+            kw[k_] = torch.from_numpy(v_); names = names + [k_]
+    if kw:
+        args = args + (kw,)
     torch.onnx.export(net, args, path, opset_version=opset, input_names=names,
                       output_names=OUTPUT_NAMES + (["occ"] if OCC_HEAD else []) + (["ego_f3"] if getattr(net, "f3_npu", None) is not None else []),
                       do_constant_folding=True, dynamo=False)
     return path
 
+
+
+def lane_bias(lane):
+    """Inference-only lane logit correction (shared by MiteEval and the demo). lane [B, C, H, W] on the canonical grid (row 0 = C_XF ahead).
+    METEOR_LANE_BIAS: "cls,..:val" entries separated by ";" (e.g. "4:0.5;3:0.25"): constant logit offset per class.
+    METEOR_LANE_FAR : "cls,..:x0,x1,val" entries separated by ";": 0 at x0 m ahead, linear to val beyond x1 m (e.g. "3:20,35,-3").
+    METEOR_LANE_THIN: keep only the per-row local maxima (+- k cells) of class 4."""
+    lb, lf = os.environ.get("METEOR_LANE_BIAS"), os.environ.get("METEOR_LANE_FAR")
+    lt = os.environ.get("METEOR_LANE_THIN")
+    if not lb and not lf and not lt:
+        return lane
+    lane = lane.clone()
+    for g in (lb or "").split(";"):
+        if g.strip():
+            cls, val = g.split(":")
+            for c in cls.split(","):
+                lane[:, int(c)] += float(val)
+    if lf:
+        H = lane.shape[-2]; res = (C_XF + C_XR) / H
+        x = C_XF - (torch.arange(H, device=lane.device, dtype=torch.float32) + 0.5) * res
+        for g in lf.split(";"):
+            if g.strip():
+                cls, p = g.split(":"); x0, x1, val = (float(v) for v in p.split(","))
+                ramp = ((x - x0) / max(x1 - x0, 1e-3)).clamp(0, 1) * val
+                for c in cls.split(","):
+                    lane[:, int(c)] += ramp.view(H, 1).to(lane.dtype)
+    if lt:
+        k = int(lt)
+        p = torch.softmax(lane.float(), 1)[:, 4:5]
+        m4 = (lane.argmax(1, keepdim=True) == 4)
+        keep = m4 & (p >= F.max_pool2d(p, (1, 5), stride=1, padding=(0, 2)) - 1e-6)
+        if k > 0:
+            keep = F.max_pool2d(keep.float(), (1, 2 * k + 1), stride=1, padding=(0, k)) > 0
+        drop = (m4 & ~keep)[:, 0]
+        lane[:, 4][drop] = lane[:, 4][drop] - 30.0
+    return lane
 
 
 def reg_half_angle(reg):
@@ -1518,8 +2047,11 @@ class MiteEval(nn.Module):
         self.net = net
 
     def forward(self, imgs, K, T_cam_ego, v0, **kw):
-        o = self.net.forward_geo(imgs, K, T_cam_ego, v0.view(-1), acc=kw.get("acc", getattr(self, "_acc", None)))
+        o = self.net.forward_geo(imgs, K, T_cam_ego, v0.view(-1), acc=kw.get("acc", getattr(self, "_acc", None)),
+                                 lidar=kw.get("lidar", getattr(self, "_lidar", None)))
         self._fused_bev = getattr(self.net, "_fused_bev", None)     # read by F3 (dump_f3_cache / f3_refine)
+        self._o = o
+        o["lane"] = lane_bias(o["lane"])
         return (o["lane"], o["dlog"], o["seg2d"], o["hm"], reg_half_angle(o["reg"]),
                 o["stationary"], o["risk"], o["ego"])
 
@@ -1549,7 +2081,7 @@ def load_mite_eval(path, device="cuda", verbose=True):
     # rebuild from defaults (otherwise loading several ckpts in one process carries over the previous config, e.g. r50 -> r18 size mismatch)
     IMG_H, IMG_W = a.get("img_h") or _DEF["IMG_H"], a.get("img_w") or _DEF["IMG_W"]
     N_CAM = int(a.get("n_cams") or _DEF["N_CAM"])   # single-camera ckpts
-    set_bev_front(int(a.get("bev_front") or 0))      # front-only internal BEV grid
+    set_bev_range_from_args(a)
     global YAW2
     YAW2 = int(a.get("yaw2") or 0)
     if YAW2:
@@ -1561,8 +2093,30 @@ def load_mite_eval(path, device="cuda", verbose=True):
             if verbose:
                 print("[meteorite] YAW2 ckpt: setting bevlane.model._YAW2 = 0 (MiteEval already halves the angle; avoids double conversion)", flush=True)
             _MD._YAW2 = 0
-    global OCC_HEAD
+    global OCC_HEAD, OCC_DEEP
     OCC_HEAD = 1 if float(a.get("occ_w") or 0) > 0 else 0
+    OCC_DEEP = int(a.get("occ_deep") or 0)
+    global EGO_EXT, EGO_EXT_HEAD, TURN_CMD, EGO_KIN
+    global EGO_KIN_ATT, EGO_FM, EGO_KIN_NAV, EGO_KIN_JOINT, EGO_KIN_ANCHOR, EGO_KIN_RESCORE
+    EGO_KIN_RESCORE = int(float(a.get("ego_kin_rescore") or 0) > 0)
+    global EGO_KIN_PREV, EGO_KIN_NPU, EGO_KIN_BEV
+    EGO_KIN_BEV = int(a.get("ego_kin_bev") or 0)
+    EGO_KIN_NPU = int(a.get("ego_kin_npu") or 0)
+    EGO_KIN_PREV = int(a.get("ego_kin_prev_dim") or 0)
+    EGO_KIN_ANCHOR = int(a.get("ego_kin_anchor") or 0)
+    global EGO_KIN_ROUTE
+    EGO_KIN_ROUTE = int(a.get("ego_kin_route") or 0)
+    global TL_IN
+    TL_IN = int(a.get("tl_in") or 0)
+    global TL_HEAD
+    TL_HEAD = int(a.get("tl_head") or 0)             # --tl-head 1: the vector feeds the 6 s head instead of tl_stem
+    EGO_KIN_NAV = int(a.get("ego_kin_nav") or 0); EGO_KIN_JOINT = int(a.get("ego_kin_joint") or 0)
+    EGO_FM = int(a.get("ego_fm") or 0)
+    EGO_KIN_ATT = int(a.get("ego_kin_att") or 0)
+    EGO_KIN = int(a.get("ego_kin") or 0)             # kinematic path head
+    TURN_CMD = int(a.get("turn_cmd") or 0)
+    EGO_EXT = int(a.get("ego_ext") or 0)
+    EGO_EXT_HEAD = int(a.get("ego_ext_head") or 1)
     FS = int(a.get("feat_stride") or _DEF["FS"])
     FH, FW = IMG_H // FS, IMG_W // FS
     print(f"[meteorite] ckpt geometry: input {IMG_H}x{IMG_W} (feature {FH}x{FW}), cams {N_CAM}", flush=True)
@@ -1579,17 +2133,26 @@ def load_mite_eval(path, device="cuda", verbose=True):
     LIFT_LR = int(a.get("lift_lr", 0) or 0)
     LR_BLK, LR_RANK = int(a.get("lr_blk") or 50), int(a.get("lr_rank") or 32)
     GLR_BLK, GLR_RANK = int(a.get("glr_blk") or 100), int(a.get("glr_rank") or 16)
-    global LR_RECT, LR_MARGIN
+    global LR_RECT, LR_MARGIN, LR_RANK_TIERS, GLR_RANK_TIERS
+    LR_RANK_TIERS = _parse_tiers(a.get("lr_rank_tiers", "")); GLR_RANK_TIERS = _parse_tiers(a.get("glr_rank_tiers", ""))
     LR_RECT = int(a.get("lr_rect", 0) or 0); LR_MARGIN = float(a.get("lr_margin") or 0.15)
-    global GLR_HALF, LR_ROWS_ONLY
+    global GLR_HALF, LR_ROWS_ONLY, GG_HALF, PROJ
     LR_ROWS_ONLY = int(a.get("lr_rows_only", 0) or 0); GLR_HALF = int(a.get("glr_half", 0) or 0)
+    global GLR_VPOOL
+    GLR_VPOOL = int(a.get("glr_vpool", 1) or 1)
+    GG_HALF = int(a.get("gg_half", 0) or 0)
+    PROJ = str(a.get("proj") or "pinhole")
     HEAD_V2 = int(a.get("head_v2", 0) or 0)
     global RADAR_C
     RADAR_C = 6 if int(a.get("radar", 0) or 0) else 0         # radar fusion ckpt
+    global DEPTH_CAM
+    DEPTH_CAM = int(a.get("depth_cam", 0) or 0)
     EGO_GAP = int(a.get("ego_gap", 0) or 0)                  # GAP ego/tl for single-graph NPU export
     DET_HEAD = int(a.get("det_head", 0) or 0)
     CAMW = int(a.get("cam_w", 0) or 0)
     PAINT_CLS = tuple(int(c) for c in str(a.get("paint_seg", "") or "").split(",") if c.strip())
+    global PAINT_DET2D
+    PAINT_DET2D = int(a.get("paint_det2d", 0) or 0)
     BEV2 = bool(a.get("bev2", 0))
     BEV2_C02 = a.get("bev2_c02") or _DEF["BEV2_C02"]
     BEV2_DW = a.get("bev2_dw") or _DEF["BEV2_DW"]
