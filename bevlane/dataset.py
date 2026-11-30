@@ -21,6 +21,28 @@ _CAM_FALLBACK = {"CAM_BACK_NARROW": "CAM_BACK_WIDE",
                  "CAM_FRONT_WIDE": "CAM_FRONT_NARROW"}
 
 
+def _kd_teacher(root, s, fi, cache):
+    """Box-heatmap distillation into the single-camera model: teacher logits of (scene, frame) from <root>/<scene>.npz (arrays `frames`, `hm`).
+    Frames without a teacher give zeros and flag 0 (excluded from the loss). Each worker keeps the last 8 scenes."""
+    z = cache.get(s)
+    if z is None:
+        p = os.path.join(root, f"{s}.npz")
+        z = None
+        if os.path.exists(p):
+            try:
+                d = np.load(p); z = (dict(zip(d["frames"].tolist(), range(len(d["frames"])))), d["hm"])
+            except Exception:
+                z = None
+        z = z or ({}, None)
+        if len(cache) >= 8:
+            cache.pop(next(iter(cache)))
+        cache[s] = z
+    j = z[0].get(fi)
+    if j is None:
+        return [torch.zeros(2, 200, 128), torch.tensor(0.0)]
+    return [torch.from_numpy(z[1][j].astype(np.float32)), torch.tensor(1.0)]
+
+
 def causal_acc(z, fi, n=2):
     """Current acceleration for use as an INPUT, computed from past samples only.
     ego_motion.npz "acc" uses a central difference + symmetric smoothing (extract_ego.py; looks up to 0.6 s
@@ -133,6 +155,15 @@ def rmap_inputs(root, s, f, cache):
             continue
         sp, yr = vel[k]; ac = (sp - vel[k + 1][0]) / 0.5 if vel[k + 1] is not None else 0.0
         hist[k] = (sp / 10.0, np.clip(ac, -8, 8) / 3.0, np.clip(yr, -2, 2) / 0.5, np.clip(yr / max(sp, 0.1), -0.5, 0.5) / 0.1)
+    if "hfile" not in c:
+        _hp = os.path.join(root, s, "ae2e_hist.npz")
+        c["hfile"] = np.load(_hp)["hist"] if os.path.isfile(_hp) else None
+    if c["hfile"] is not None:
+        hist = c["hfile"][fi].astype(np.float32).copy()
+    if rmap_env("_ZERO_HIST") == "1":
+        hist[:] = 0
+    elif float(rmap_env("_HIST_DROP", "0") or 0) > 0 and np.random.rand() < float(rmap_env("_HIST_DROP", "0")):
+        hist[:] = 0
     ras = np.zeros((10, RMAP_H, RMAP_W), np.float32)
     if c["map"] and f.get("gt"):
         g = cv2.imread(os.path.join(root, s, f["gt"]), 0)
@@ -141,7 +172,11 @@ def rmap_inputs(root, s, f, cache):
                 ras[k] = (g == k + 1).reshape(RMAP_H, 4, RMAP_W, 4).max(axis=(1, 3))
     if rmap_env("_NOMAP") == "1":                # "no HD map" variant: empty HD-map channels 0-7 (route + destination stay)
         ras[:8] = 0
-    if s in _RMAP_DENY or rmap_env("_NOROUTE") == "1":
+    elif float(rmap_env("_MAP_DROP", "0") or 0) > 0 and np.random.rand() < float(rmap_env("_MAP_DROP", "0")):
+        ras[:8] = 0
+    if rmap_env("_HIST_ONLY") == "1":
+        ras[:] = 0
+    elif s in _RMAP_DENY or rmap_env("_NOROUTE") == "1":
         pass                                                       # no route: route + destination channels stay empty (the map stays)
     elif fi < len(pose) and rmap_env("_ROUTE", "trace") == "lanelet":
         # lane-level Lanelet2 corridor (bevlane/route_corridor.py); scenes without a valid route leave ch8/ch9 empty
@@ -183,14 +218,105 @@ def rmap_inputs(root, s, f, cache):
         hist = _rmap_hist_past64(root, s, f, c)
     return torch.from_numpy(hist.reshape(-1)), torch.from_numpy(ras)
 
+_TEACH = {}
 # Scenes whose GT comes from an HD map (no yaw correction; map/route rasters available) are
 # recognised by a name prefix, set with METEOR_HDMAP_PREFIX (default "KITS_" = scenes converted by
 # tools/kitscenes/kitscenes_to_bevlane.py; empty = no such scenes).
 HDMAP_PREFIX = os.environ.get("METEOR_HDMAP_PREFIX", "KITS_")
+def nav_cmd(pose, i):
+    """Turn instruction of frame i, derived from the driven path: a turn = heading change
+    of more than 40 deg within 30 m of path, looked for up to 60 m ahead. Returns (side 0 none / 1 left / 2 right, distance to the turn in m, rounded to 10 m, min 10)."""
+    p = np.asarray(pose[i:], np.float64)
+    if len(p) < 2:
+        return 0, 0.0
+    d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(p[:, :2], axis=0), axis=1))]
+    dy = np.unwrap(p[:, 2]) - p[0, 2]
+    for j in range(len(p)):
+        if d[j] > 60:
+            break
+        k = np.searchsorted(d, d[j] + 30.0)
+        if k < len(p) and abs(dy[k] - dy[j]) > np.radians(40):
+            return (1 if dy[k] - dy[j] > 0 else 2), float(max(int(round(d[j] / 10.0)) * 10, 10))
+    return 0, 0.0
 
 
 def _hdmap_scene(s):
     return bool(HDMAP_PREFIX) and s.startswith(HDMAP_PREFIX)
+_TLIN = {}
+def tl_in_vec(root, scene):
+    """Optional traffic-light vector of a scene from an external recogniser: <root>/<scene>/tl_in.npz `vec` float32 [F, 24] (row = manifest frame id), None when the file is
+    missing or unreadable. Loaded once per scene per process."""
+    k = (root, scene)
+    if k not in _TLIN:
+        if len(_TLIN) > 4096:                     # bound the per-worker memory (about 15 kB per scene)
+            _TLIN.clear()
+        try:
+            with np.load(os.path.join(root, scene, "tl_in.npz"), allow_pickle=False) as z_:
+                v = np.asarray(z_["vec"], np.float32)
+            _TLIN[k] = v if v.ndim == 2 and v.shape[1] == 24 else None
+        except Exception:
+            _TLIN[k] = None
+    return _TLIN[k]
+
+
+ROUTE_D = (5.0, 10.0, 15.0, 20.0, 30.0, 50.0)
+def route_pts(pose, i):
+    """Route points of frame i: the points 5, 10, 15, 20, 30, 50 m of
+    arc length ahead along the DRIVEN path (pose[i:], x y yaw in the world), in the ego frame of frame i (x forward, y left), divided by 10. Past the end of the
+    recorded path the route goes on straight along its last course (no flag: a flag would tell how far the car gets, i.e. its future speed). Returns float32 [12]."""
+    p = np.asarray(pose[i:], np.float64)
+    xy = p[:, :2] - p[0, :2]; c, s = np.cos(p[0, 2]), np.sin(p[0, 2])
+    loc = np.stack([c * xy[:, 0] + s * xy[:, 1], -s * xy[:, 0] + c * xy[:, 1]], 1)
+    seg = np.linalg.norm(np.diff(loc, axis=0), axis=1) if len(loc) > 1 else np.zeros(0)
+    keep = np.r_[True, seg > 0.05]; loc = loc[keep]                       # drop the points of a standstill
+    d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(loc, axis=0), axis=1))] if len(loc) > 1 else np.zeros(1)
+    if len(loc) > 1 and d[-1] > 1.0:
+        j = np.searchsorted(d, d[-1] - 1.0); u = loc[-1] - loc[max(min(j, len(loc) - 2), 0)]; u = u / max(np.linalg.norm(u), 1e-6)
+    else:
+        u = np.array([1.0, 0.0])                                          # no path: straight ahead
+    out = np.zeros((len(ROUTE_D), 2), np.float32)
+    for k, r in enumerate(ROUTE_D):
+        if r <= d[-1]:
+            out[k] = [np.interp(r, d, loc[:, 0]), np.interp(r, d, loc[:, 1])]
+        else:
+            out[k] = loc[-1] + u * (r - d[-1])
+    return (out / 10.0).reshape(-1)
+
+
+_GPREV = {}
+def gprev_table():
+    """METEOR_GPREV=<dir with g.npy [n, D] float16 and keys.npy 'scene:frame'>: pooled planner feature of
+    stored frames. Returns (index dict, memmap) or None."""
+    d = os.environ.get("METEOR_GPREV", "")
+    if not d:
+        return None
+    if d not in _GPREV:
+        k = np.load(os.path.join(d, "keys.npy")); _GPREV[d] = ({str(x): i for i, x in enumerate(k)}, np.load(os.path.join(d, "g.npy"), mmap_mode="r"))
+    return _GPREV[d]
+
+
+def teacher_paths():
+    """METEOR_EGO_TEACHER=<dir of shard_*.jsonl with one JSON object per line: scene, frame, p12, nav>: {(scene, frame): p12 [12,2] float32} (0.5..6.0 s, raw ego frame).
+    METEOR_EGO_TEACHER_NOTURN=1 drops the frames whose navigation text is not a straight instruction (the teacher followed a route the student cannot see)."""
+    d = os.environ.get("METEOR_EGO_TEACHER", "")
+    if not d:
+        return None
+    if d not in _TEACH:
+        import glob, json
+        noturn = os.environ.get("METEOR_EGO_TEACHER_NOTURN", "0") == "1"; t = {}
+        for p in sorted(glob.glob(os.path.join(d, "shard_*.jsonl"))):
+            for l in open(p):
+                try:
+                    r = json.loads(l)
+                except Exception:
+                    continue
+                if r.get("p12") is None or len(r["p12"]) != 12:
+                    continue
+                if noturn and "straight" not in str(r.get("nav") or "straight").lower():
+                    continue
+                t[(r["scene"], int(r["frame"]))] = np.asarray(r["p12"], np.float32)
+        _TEACH[d] = t
+    return _TEACH[d]
 
 
 class BevLaneDataset(Dataset):
@@ -244,7 +370,9 @@ class BevLaneDataset(Dataset):
         # BEV rasters outside the sector become ignore/background, box lists are filtered.
         self.front_mask = None
         if front_mask:
-            x0, x1, y0, y1 = [float(v) for v in front_mask.split(",")]
+            fm_ = front_mask.split(",")
+            self.front_mask_rect = len(fm_) > 4 and fm_[4] == "rect"
+            x0, x1, y0, y1 = [float(v) for v in fm_[:4]]
             r0, r1 = int((80 - x1) / 0.2), int((80 - x0) / 0.2)   # rows: x1(top)..x0
             c0, c1 = int((50 - y1) / 0.2), int((50 - y0) / 0.2)   # cols: y1(left)..y0
             self.front_mask = (x0, x1, y0, y1, max(r0, 0), min(r1, 800), max(c0, 0), min(c1, 500))
@@ -273,6 +401,10 @@ class BevLaneDataset(Dataset):
         self.unk2_key = unk2_key
         self.with_sdmap = with_sdmap
         self.n_cams = int(n_cams)
+        _cs = os.environ.get("METEOR_CAM_SEL", "")
+        self.cam_sel = [int(c) for c in _cs.split(",") if c.strip()] or None
+        if self.cam_sel is not None:
+            assert len(self.cam_sel) == self.n_cams and self.cam_sel == sorted(self.cam_sel), (self.cam_sel, self.n_cams)
         self.with_tlin = with_tlin
         self._unk_cache = {}
         self.temporal_hist = temporal_hist   # v29: N history slots
@@ -319,7 +451,7 @@ class BevLaneDataset(Dataset):
             except Exception:
                 continue
             miss = [c for c in CAMS if c not in m["cams"]]
-            if len(miss) > 3:                   # too little of the rig left
+            if len(miss) > int(os.environ.get("METEOR_MAX_MISSING_CAMS", "3")):
                 continue
             # Geometry for an absent camera: borrow the analogous present one.
             # The image fed there is all zeros, so only the pose has to be
@@ -338,6 +470,13 @@ class BevLaneDataset(Dataset):
             Tc = np.stack([np.linalg.inv(
                 np.array(m["cams"][sub.get(c, c)]["T_ego_cam"], np.float32))
                 for c in CAMS])
+            _sky = list(CAMS) if os.environ.get("METEOR_CAM_OFF") == "1" else miss
+            if os.environ.get("METEOR_SKY_CAMS"):
+                _sky = sorted(set(_sky) | {CAMS[int(x)] for x in os.environ["METEOR_SKY_CAMS"].split(",") if x})
+            if _sky and (os.environ.get("METEOR_ABSENT_SKY") == "1" or os.environ.get("METEOR_CAM_OFF") == "1" or os.environ.get("METEOR_SKY_CAMS")):
+                for c in _sky:
+                    Te = np.eye(4, dtype=np.float32); Te[2, 3] = 1000.0
+                    Tc[CAMS.index(c)] = np.linalg.inv(Te)
             self.calib[s] = (K, Tc)
             self.hw[s] = tuple(m.get("img_hw", (432, 768)))
             # Scenes whose 3D-box annotation was never produced. x2gen2 ships
@@ -386,6 +525,8 @@ class BevLaneDataset(Dataset):
                 frames = frames[trim_start:stop]
             if max_per_scene:
                 frames = frames[:max_per_scene]
+            if augment and os.environ.get("METEOR_EGO_TEACHER_ONLY", "0") == "1" and teacher_paths() is not None:   # training on the teacher frames only
+                _tp = teacher_paths(); frames = [f for f in frames if (s, int(f["frame"])) in _tp]
             # METEOR_KITS_BOX=1: KITScenes scenes read the 3D box auto-labels (bev_box_c / agent_traj_c written by
             # tools/kitscenes/kits_box_gt.py) as box GT and leave the no-box list. Default: KITScenes scenes have no box GT.
             if KITS_BOX and s.startswith("KITS_") and os.path.isdir(os.path.join(root, s, "bev_box_c")):
@@ -405,6 +546,8 @@ class BevLaneDataset(Dataset):
         if s in self._fovcache:
             return self._fovcache[s]
         x0, x1, y0, y1, r0, r1, c0, c1 = self.front_mask
+        if getattr(self, "front_mask_rect", False):
+            ok = np.ones((r1 - r0, c1 - c0), bool); self._fovcache[s] = (ok, ok); return self._fovcache[s]
         K, Tc = self.calib[s]
         # K is already scaled by img_scale (self.calib), so the image size must be scaled the same way.
         #   Using the unscaled hw (432x768) at 720p (img_scale 1.6667) marked the bottom 40 % of the image
@@ -456,10 +599,27 @@ class BevLaneDataset(Dataset):
         gone = set(self.absent.get(s, ()))
         if os.environ.get("METEOR_ABSENT_CAMS"):                     # zero-image the listed cameras in every sample (indices into CAMS: 6 = CAM_FRONT_NARROW, 3 = CAM_BACK_WIDE)
             gone |= {int(x) for x in os.environ["METEOR_ABSENT_CAMS"].split(",") if x}
+        if os.environ.get("METEOR_CAM_OFF") == "1":
+            gone |= set(range(len(CAMS)))
+        if os.environ.get("METEOR_SKY_CAMS"):
+            gone |= {int(x) for x in os.environ["METEOR_SKY_CAMS"].split(",") if x}
+        _sd = float(os.environ.get("METEOR_SUBSET_DROP", "0") or 0)
+        if _sd > 0 and self.augment and np.random.rand() < _sd:
+            _subs = [[int(x) for x in g.split(",") if x] for g in os.environ.get("METEOR_SUBSET_LIST", "7;6,7;3,4,5,7;1,2,3,4,5,7;1,2,3,4,5,6,7").split(";")]
+            _pick = set(_subs[np.random.randint(len(_subs))]) - gone
+            if _pick:
+                gone |= _pick
+                Tc = Tc.copy()
+                for ci in _pick:
+                    Te = np.eye(4, dtype=np.float32); Te[2, 3] = 1000.0
+                    Tc[ci] = np.linalg.inv(Te)
         if self.cam_drop and 7 not in gone and np.random.rand() < self.cam_drop:
             gone.add(7)
         for ci, c in enumerate(CAMS):
-            if ci >= self.n_cams:
+            if self.cam_sel is not None:
+                if ci not in self.cam_sel:
+                    continue
+            elif ci >= self.n_cams:
                 break          # tail cams are dropped below; their jpgs may not exist
             if ci in gone:
                 imgs.append(np.zeros(
@@ -499,6 +659,12 @@ class BevLaneDataset(Dataset):
             imgs.append(img.transpose(2, 0, 1))
         gk = self.gt_key if self.gt_key in f else "gt"
         gt = cv2.imread(os.path.join(self.root, s, f[gk]), 0) if gk in f else None
+        _ld = int(os.environ.get("METEOR_LANE_DILATE", "0") or 0)
+        if _ld > 0 and gt is not None and self.augment:
+            _k = np.ones((2 * _ld + 1, 2 * _ld + 1), np.uint8)
+            for _c in (int(c) for c in os.environ.get("METEOR_LANE_DILATE_CLS", "3,4").split(",")):
+                _m = cv2.dilate((gt == _c).astype(np.uint8), _k) > 0
+                gt[_m & np.isin(gt, (0, 1, 2))] = _c
         if gt is None:
             if not self.gt_optional:
                 return None            # caller advances
@@ -557,9 +723,10 @@ class BevLaneDataset(Dataset):
         # information, which is what you want for rig robustness and not what
         # you want for latency.
         nc = self.n_cams
+        _si = self.cam_sel if self.cam_sel is not None else list(range(nc))
         out = [torch.from_numpy(np.ascontiguousarray(np.stack(imgs[:nc]))),
-               torch.from_numpy(np.ascontiguousarray(K[:nc])),
-               torch.from_numpy(np.ascontiguousarray(Tc[:nc])),
+               torch.from_numpy(np.ascontiguousarray(K[_si])),
+               torch.from_numpy(np.ascontiguousarray(Tc[_si])),
                torch.from_numpy(np.ascontiguousarray(gt.astype(np.int64)))]
         if self.with_depth:
             try:
@@ -573,14 +740,16 @@ class BevLaneDataset(Dataset):
                               for c in d])
             if len(CAMS) == 8:
                 try:
-                    dn = np.load(os.path.join(self.root, s, f["depth4n"]))["depth"]
+                    _nk = os.environ.get("METEOR_NARROW_DEPTH_KEY", "depth4n")
+                    dn = np.load(os.path.join(self.root, s, f.get(_nk) or f["depth4n"]))["depth"]
                     dn = dn.astype(np.float32)
                     if self.depth_hw and dn.shape[1:] != tuple(self.depth_hw):
                         H2, W2 = self.depth_hw
                         dn = np.stack([cv2.resize(c, (W2, H2),
                                        interpolation=cv2.INTER_NEAREST) for c in dn])
                     if dn.shape[1:] != d.shape[1:]:   # stale/mismatched narrow
-                        dn = np.zeros((2,) + d.shape[1:], np.float32)
+                        H2, W2 = d.shape[1:]
+                        dn = np.stack([cv2.resize(c, (W2, H2), interpolation=cv2.INTER_NEAREST) for c in dn]) if dn.ndim == 3 and dn.shape[0] == 2 else np.zeros((2,) + d.shape[1:], np.float32)
                 except Exception:
                     dn = np.zeros((2,) + d.shape[1:], np.float32)
                 d = np.concatenate([d, dn], 0)
@@ -589,7 +758,9 @@ class BevLaneDataset(Dataset):
                 for ci in gone:
                     if ci < d.shape[0]:
                         d[ci] = 0.0
-            out.append(torch.from_numpy(np.ascontiguousarray(d[:nc])))
+            if max(_si) >= d.shape[0]:
+                d = np.concatenate([d, np.zeros((max(_si) + 1 - d.shape[0],) + d.shape[1:], d.dtype)], 0)
+            out.append(torch.from_numpy(np.ascontiguousarray(d[_si])))
         if self.with_seg2d:
             try:
                 sg = np.load(os.path.join(self.root, s, f.get(self.seg2d_key) or f["seg2d21"]))["seg"]   # finer target (seg2d21_hr) if present, else seg2d21
@@ -600,7 +771,7 @@ class BevLaneDataset(Dataset):
                 for ci in gone:
                     if ci < sg.shape[0]:
                         sg[ci] = 255           # ignore index
-            out.append(torch.from_numpy(sg[:nc].astype(np.int64)))
+            out.append(torch.from_numpy(sg[_si].astype(np.int64)))
         if self.with_box:
             bx = cv2.imread(os.path.join(self.root, s, f.get("bev_box", "_")), 0)
             if bx is None:
@@ -643,6 +814,8 @@ class BevLaneDataset(Dataset):
                     in_fov_ = np.zeros(an, bool)
                     ok_ = in_rect_ & (rr_ >= r0_) & (rr_ < r1_) & (cc_ >= c0_) & (cc_ < c1_)
                     in_fov_[ok_] = v_vis_[rr_[ok_] - r0_, cc_[ok_] - c0_]
+                    if os.environ.get("METEOR_FOV_KEEP_OUT") == "1":
+                        in_fov_[ok_] = True
                     keep_ = np.where(in_rect_ & in_fov_)[0]
                     ab2 = np.zeros_like(ab); at2 = np.zeros_like(at); av2 = np.zeros_like(av)
                     ab2[:len(keep_)] = ab[keep_]; at2[:len(keep_)] = at[keep_]; av2[:len(keep_)] = av[keep_]
@@ -680,11 +853,20 @@ class BevLaneDataset(Dataset):
                 for ci in gone:
                     if ci < len(c2):
                         c2[ci] = 0         # no image -> no 2D boxes to find
-            out.append(torch.from_numpy(b2[:nc]))
-            out.append(torch.from_numpy(np.asarray(c2[:nc]).astype(np.int64)))
+            out.append(torch.from_numpy(b2[_si]))
+            out.append(torch.from_numpy(np.asarray(c2)[_si].astype(np.int64)))
         if self.with_ego:
             # [18] = wp(12), v0, acc, steer, brake, valid (0 when missing), acc_causal (input; past only)
-            e = np.zeros(18, np.float32)
+            _ext = os.environ.get("METEOR_EGO_EXT", "0") == "1"
+            _cmd = os.environ.get("METEOR_TURN_CMD", "0") == "1"
+            _tp = teacher_paths() if _ext else None                # teacher path: e[44:68] = p12, e[68] = 1 when present
+            _nav = os.environ.get("METEOR_NAV_CMD", "0") == "1"   # route instruction: e[69] = side, e[70] = distance (nav_cmd)
+            _gp = gprev_table() if _nav else None                  # past frames: e[71] = 1 when stored, e[72:72+D] = g(f-2) - g(f), e[72+D:72+2D] = g(f-5) - g(f)
+            _rt = os.environ.get("METEOR_ROUTE_PTS", "0") == "1"   # route points: e[71:83] = 6 points (x, y) / 10, e[83] = 1 when present (route_pts); not together with METEOR_GPREV
+            assert not (_rt and _gp is not None), "METEOR_ROUTE_PTS and METEOR_GPREV share e[71:]"
+            _tli = os.environ.get("METEOR_TL_IN", "0") == "1"
+            assert not (_tli and _gp is not None), "METEOR_TL_IN and METEOR_GPREV: e[71:] is read as the past-frame block"
+            e = np.zeros(108 if _tli else 84 if _rt else (72 + 2 * _gp[1].shape[1]) if _gp is not None else 71 if _nav else (69 if _tp is not None else (44 if _cmd else (43 if _ext else 18))), np.float32)
             if s not in self._ego_cache:
                 p = os.path.join(self.root, s, "ego_motion.npz")
                 try:
@@ -699,6 +881,11 @@ class BevLaneDataset(Dataset):
                     _alt = os.environ.get("METEOR_EGO_WP_FILE")
                     if _alt and os.path.exists(os.path.join(self.root, s, _alt)):
                         self._ego_cache[s]["wp"] = np.load(os.path.join(self.root, s, _alt))["wp"]
+                    if _cmd and os.path.exists(os.path.join(self.root, s, "turn_cmd.npz")):
+                        self._ego_cache[s]["turn_cmd"] = np.load(os.path.join(self.root, s, "turn_cmd.npz"))["cmd"]
+                    if _ext and os.path.exists(os.path.join(self.root, s, "ego_motion_6s.npz")):
+                        _z6 = np.load(os.path.join(self.root, s, "ego_motion_6s.npz"))
+                        self._ego_cache[s]["wp12"], self._ego_cache[s]["valid12"] = _z6["wp12"], _z6["valid12"]
                 except Exception:
                     self._ego_cache[s] = None
             z = self._ego_cache[s]
@@ -719,12 +906,44 @@ class BevLaneDataset(Dataset):
                 e[17] = causal_acc(z, fi)          # causal accel for inputs (e[13] acc looks ahead; target only)
                 if self.ego_mask_prefix and s.startswith(self.ego_mask_prefix):
                     e[16] = 0.0        # perception only (excluded from E2E loss)
+                if _ext and "wp12" in z and fi < len(z["valid12"]):
+                    w12 = z["wp12"][fi].reshape(12, 2)
+                    if self.yaw_fix_deg and not _hdmap_scene(s):   # same corrective rotation as the 3 s target above
+                        th_ = np.radians(self.yaw_fix_deg); c_, s_ = np.cos(th_), np.sin(th_)
+                        w12 = np.stack([c_ * w12[:, 0] - s_ * w12[:, 1], s_ * w12[:, 0] + c_ * w12[:, 1]], 1)
+                    e[18:42] = w12.reshape(-1)
+                    e[42] = float(z["valid12"][fi]) * e[16]
+                if _nav and "pose" in z:
+                    e[69], e[70] = nav_cmd(z["pose"], int(fi))
+                if _rt and "pose" in z and fi < len(z["pose"]):
+                    r12 = route_pts(z["pose"], int(fi)).reshape(6, 2)
+                    if self.yaw_fix_deg and not _hdmap_scene(s):   # same corrective rotation as the path targets
+                        th_ = np.radians(self.yaw_fix_deg); c_, s_ = np.cos(th_), np.sin(th_)
+                        r12 = np.stack([c_ * r12[:, 0] - s_ * r12[:, 1], s_ * r12[:, 0] + c_ * r12[:, 1]], 1)
+                    e[71:83] = r12.reshape(-1); e[83] = 1.0
+                if _tp is not None and (s, int(fi)) in _tp:
+                    t12 = _tp[(s, int(fi))]
+                    if self.yaw_fix_deg and not _hdmap_scene(s):
+                        th_ = np.radians(self.yaw_fix_deg); c_, s_ = np.cos(th_), np.sin(th_)
+                        t12 = np.stack([c_ * t12[:, 0] - s_ * t12[:, 1], s_ * t12[:, 0] + c_ * t12[:, 1]], 1)
+                    e[44:68] = t12.reshape(-1); e[68] = e[16]
+                if _gp is not None:
+                    _i = [_gp[0].get(f"{s}:{int(fi) - _d}") for _d in (0, 2, 5)]
+                    if None not in _i:
+                        _D = _gp[1].shape[1]; _g0 = np.asarray(_gp[1][_i[0]], np.float32)
+                        e[71] = 1.0; e[72:72 + _D] = np.asarray(_gp[1][_i[1]], np.float32) - _g0; e[72 + _D:72 + 2 * _D] = np.asarray(_gp[1][_i[2]], np.float32) - _g0
+                if _cmd and "turn_cmd" in z and fi < len(z["turn_cmd"]):
+                    e[43] = float(z["turn_cmd"][fi])
+            if _tli:                                               # independent of ego_motion.npz (filled also when the ego record is missing)
+                _tv = tl_in_vec(self.root, s)
+                if _tv is not None and 0 <= int(f["frame"]) < len(_tv):
+                    e[84:108] = _tv[int(f["frame"])]
             out.append(torch.from_numpy(e))
         if self.with_occ:
             try:
                 oc = np.load(os.path.join(self.root, s, f["occ"]))["occ"]
             except Exception:                 # not extracted yet -> all ignore
-                oc = np.full((16, 200, 200), 255, np.uint8)
+                oc = np.full((16,) + tuple(int(v) for v in os.environ.get("METEOR_OCC_SHAPE", "200,200").split(",")), 255, np.uint8)
             out.append(torch.from_numpy(oc.astype(np.int64)))
         if self.with_tl:
             # [1] int64 state: 0 none / 1 green / 2 yellow / 3 red; 255 = no GT
@@ -850,6 +1069,10 @@ class BevLaneDataset(Dataset):
                         ci = int(b[0])
                         if not 0 <= ci < 8:
                             continue
+                        if self.cam_sel is not None:
+                            if ci not in self.cam_sel:
+                                continue
+                            ci = self.cam_sel.index(ci)
                         x1 = int(np.clip(b[1] * 48, 0, 47))
                         x2 = int(np.clip(b[3] * 48, 0, 47)) + 1
                         y1 = int(np.clip(b[2] * 27, 0, 26))
@@ -970,6 +1193,16 @@ class BevLaneDataset(Dataset):
             out.append(torch.from_numpy(np.ascontiguousarray(pimgs)))
             out.append(torch.from_numpy(rel))
             out.append(torch.from_numpy(pv))
+        if os.environ.get("METEOR_KD_TEACHER"):
+            kd_ = _kd_teacher(os.environ["METEOR_KD_TEACHER"], s, int(f["frame"]), self.__dict__.setdefault("_kd_cache", {}))
+            vis_ = torch.zeros(1, 200, 128)
+            if self.front_mask is not None:
+                _, v_ = self._fov_front(s)
+                v2 = v_[: v_.shape[0] // 2 * 2, : v_.shape[1] // 2 * 2].reshape(v_.shape[0] // 2, 2, v_.shape[1] // 2, 2).any(3).any(1)
+                vis_[0, :min(200, v2.shape[0]), 1:1 + min(127, v2.shape[1])] = torch.from_numpy(v2[:200, :127].astype(np.float32))
+            else:
+                vis_[:] = 1.0
+            out.extend([torch.cat([kd_[0], vis_]), kd_[1]])
         if rmap_env("", "0") == "1":   # route / map conditioning inputs (last 2 items: hist [32|256], ras [10,200,125])
             out.extend(rmap_inputs(self.root, s, f, self.__dict__.setdefault("_rm_cache", {})))
         # clone -> each tensor owns fresh, resizable storage (from_numpy storage
