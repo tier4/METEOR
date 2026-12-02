@@ -172,8 +172,12 @@ python3 tools/meteor2/probe_occ.py gather=out/ckpt_gather/last.pt
 
 | Model | Vehicle AP | Pedestrian AP | BEV mIoU | OCC mIoU | 3 s ADE | 6 s ADE (route) | 6 s ADE (no route) |
 |---|---|---|---|---|---|---|---|
-| METEOR2, Gather form | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| METEOR2, NPU form | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| METEOR2, Gather form | 0.495 | 0.213 | 0.186 | 0.197 | 0.554 m | 1.424 m | 1.529 m |
+| METEOR2, NPU form | 0.488 | 0.212 | 0.185 | 0.190 | 0.559 m | 1.431 m | 1.532 m |
+
+In-house validation set (cameras + ego-motion history, no HD map, LiDAR or radar). Vehicle / pedestrian AP = BEV box AP,
+OCC mIoU = mean over the occupied classes (free space excluded), ADE = mean L2 error of the waypoints at 0.5 s steps,
+measured with `METEOR_KIN_STOP_GATE=0.3`. The Gather-form row uses the two-block OCC head (`--occ-deep 2`).
 
 ### METEOR2 Nano — one front camera, the whole network on the accelerator
 
