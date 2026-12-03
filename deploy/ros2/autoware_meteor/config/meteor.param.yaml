@@ -1,0 +1,25 @@
+/**:
+  ros__parameters:
+    engine_path: $(var model_path)/meteor_v157c3Z_lidar_fp16.engine  # export: IMPLEMENTATION_PLAN.md §9 (LiDAR)
+    use_cuda_graph: false  # true needs an engine built with --max-aux-streams 0
+    gpu_id: 0
+    image_transport: raw  # or compressed
+    anchor_camera_id: 0  # slot that triggers inference; pick the camera that arrives last
+    max_camera_time_diff: 0.05  # [s] reject the set if max(stamp) - min(stamp) exceeds this
+    velocity_topic_type: velocity_report  # velocity_report | odometry
+    max_velocity_age: 0.5  # [s]
+    use_lidar: true  # needs an engine exported --with-lidar; no cloud in max_lidar_time_diff = camera-only (bit-equal)
+    max_lidar_time_diff: 0.1  # [s]
+    base_frame: base_link
+    score_threshold_3d: 0.3
+    topk_3d: 64
+    box_nms: true  # runtime.py _box_nms (shrink 0.8, margin 0.2 m): removes duplicate peaks of one object
+    box_height: [1.6, 1.7]  # [m] vehicle, VRU; the network predicts no height
+    ego_mode_hysteresis: 0.35
+    score_threshold_2d: 0.3  # 2D detection and the unknown-obstacle lift (METEOR_TH2D)
+    topk_2d_per_camera: 48
+    hidden_2d_classes: [7]  # 2D class ids not published (7 road_paint, as METEOR_2D_HIDE)
+    # engine outputs left on the GPU (no copy, their topics stay silent). lane_logit is only for
+    # temporal fusion, depth (argmax bins) is superseded by depth_mean. Add occ to save its
+    # 25.6 MB copy per frame when nobody needs ~/output/occupancy.
+    skip_outputs: [lane_logit, depth]

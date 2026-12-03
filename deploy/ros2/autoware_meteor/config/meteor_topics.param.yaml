@@ -1,0 +1,29 @@
+# Input topics. Array index = engine camera slot, in training order:
+#   0 CAM_FRONT_WIDE, 1 CAM_FRONT_LEFT, 2 CAM_FRONT_RIGHT, 3 CAM_BACK_WIDE,
+#   4 CAM_BACK_LEFT, 5 CAM_BACK_RIGHT, 6 CAM_FRONT_NARROW, 7 CAM_BACK_NARROW
+# Both arrays must have exactly as many entries as the engine has cameras
+# (imgs dim 1); the node refuses to start otherwise. For an engine with fewer
+# cameras, list only the first N slots.
+/**:
+  ros__parameters:
+    input:
+      image_topics:
+        - /sensing/camera/camera0/image_rect_color
+        - /sensing/camera/camera1/image_rect_color
+        - /sensing/camera/camera2/image_rect_color
+        - /sensing/camera/camera3/image_rect_color
+        - /sensing/camera/camera4/image_rect_color
+        - /sensing/camera/camera5/image_rect_color
+        - /sensing/camera/camera6/image_rect_color
+        - /sensing/camera/camera7/image_rect_color
+      camera_info_topics:
+        - /sensing/camera/camera0/camera_info
+        - /sensing/camera/camera1/camera_info
+        - /sensing/camera/camera2/camera_info
+        - /sensing/camera/camera3/camera_info
+        - /sensing/camera/camera4/camera_info
+        - /sensing/camera/camera5/camera_info
+        - /sensing/camera/camera6/camera_info
+        - /sensing/camera/camera7/camera_info
+      pointcloud_topic: /sensing/lidar/concatenated/pointcloud  # single cloud; used only if use_lidar
+      velocity_topic: /vehicle/status/velocity_status
