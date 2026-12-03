@@ -29,8 +29,8 @@ GPU stack down to a single camera on a low-power edge accelerator.**
 
 *METEOR2 (8 cameras at 648×1152, images + ego speed only) on four of the published demo scenes,
 day and night, none of which is in its training set: metric depth for every camera, the BEV road /
-lane map with 3D boxes, and the planned ego trajectory. METEOR2 weights are coming soon; the
-published demo scenes are in the Hugging Face section below.*
+lane map with 3D boxes, and the planned ego trajectory. The METEOR2 weights are on Hugging Face
+([AutowareFoundation/meteor2](https://huggingface.co/AutowareFoundation/meteor2)); the published demo scenes are in the Hugging Face section below.*
 
 </div>
 
@@ -107,7 +107,8 @@ for the whole network in one compiled graph — image in, BEV outputs and trajec
 pre-/post-processing hops to the host CPU.
 
 **Status.** The METEOR2 / METEOR2 Nano code is in this repository (see the layout below);
-**pretrained METEOR2 and METEOR2 Nano weights are coming soon.** The released METEOR weights
+**pretrained METEOR2 weights (Gather form and NPU form) are released on Hugging Face:
+[AutowareFoundation/meteor2](https://huggingface.co/AutowareFoundation/meteor2).** METEOR2 Nano weights are coming soon. The released METEOR weights
 (v157) are unchanged and remain fully supported by this code.
 
 ### METEOR2 — the 8-camera surround model, and its KITScenes fine-tune
@@ -178,6 +179,14 @@ python3 tools/meteor2/probe_occ.py gather=out/ckpt_gather/last.pt
 In-house validation set (cameras + ego-motion history, no HD map, LiDAR or radar). Vehicle / pedestrian AP = BEV box AP,
 OCC mIoU = mean over the occupied classes (free space excluded), ADE = mean L2 error of the waypoints at 0.5 s steps,
 measured with `METEOR_KIN_STOP_GATE=0.3`. The Gather-form row uses the two-block OCC head (`--occ-deep 2`).
+
+**Pretrained weights.** Both forms are published as [AutowareFoundation/meteor2](https://huggingface.co/AutowareFoundation/meteor2) (Apache-2.0):
+`meteor2_gather.{pt,onnx,param.yaml}` and `meteor2_npu.{pt,onnx,param.yaml}`.
+
+```bash
+hf download AutowareFoundation/meteor2 --local-dir models/meteor2
+(cd models/meteor2 && sha256sum -c SHA256SUMS --ignore-missing)
+```
 
 ### METEOR2 Nano — one front camera, the whole network on the accelerator
 
@@ -437,7 +446,8 @@ released model and the demo scenes are published under the Autoware Foundation o
 |---|---|---|
 | **[AutowareFoundation/meteor](https://huggingface.co/AutowareFoundation/meteor)** (model) | `meteor_v157c3Z.onnx` — plain ONNX, camera-only, no custom ops; `meteor_v157.pt` — PyTorch checkpoint (final epoch) for fine-tuning / re-export; `meteor_v157.param.yaml` — camera order, resolution, BEV grid, output tensors; `lift_plugin_tables_r64/` — tables for the optional CUDA lift plugin; tag `v1.0` | Apache-2.0 |
 | **[AutowareFoundation/meteor-demo-scenes](https://huggingface.co/datasets/AutowareFoundation/meteor-demo-scenes)** (dataset) | six anonymised 8-camera scenes, one per road type — `highway_day`, `mountain_day`, `arterial_day`, `valday`, `valcurve`, `fast` — each with `manifest.json`, `img/`, `ego_motion.npz`, `lidar_bev/`; no ground truth; tag `v1.0` | CC-BY-4.0 |
-| METEOR2 / METEOR2 Nano (model) | checkpoints and plain ONNX for the accelerator-portable and 1-camera generations | **coming soon** |
+| **[AutowareFoundation/meteor2](https://huggingface.co/AutowareFoundation/meteor2)** (model) | METEOR2 in two forms: `meteor2_gather.pt` / `.onnx` / `.param.yaml` — Gather form (exact geometric lift, calibration as run-time input, GPUs); `meteor2_npu.pt` / `.onnx` / `.param.yaml` — NPU form (learned low-rank lift, standard operators only); `SHA256SUMS` | Apache-2.0 |
+| METEOR2 Nano (model) | checkpoint and plain ONNX for the 1-camera generation | **coming soon** |
 
 ### Reproduce the released model end to end
 
