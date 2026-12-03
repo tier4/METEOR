@@ -44,8 +44,24 @@ size_t trtDtypeSize(nvinfer1::DataType t);
 void make_warp_theta(const float* posePrev, const float* poseCur, float th[6],
                      int bev_h = 800, int bev_w = 500);
 
+// Added for the ROS 2 node (deploy/ros2/autoware_meteor). The legacy constructor
+// reads METEOR_PLUGIN_SO / METEOR_CUDAGRAPH from the environment; a composable
+// node cannot use that, because env vars are shared by every node of the
+// container process and cannot be set as ROS parameters. This struct carries
+// the same settings explicitly; the legacy constructor now builds one from the
+// environment, so meteor_realtime / meteor_infer behave as before.
+struct MeteorRTOptions {
+  std::string engine_path;
+  std::vector<std::string> plugin_paths;  // dlopen'd before deserialization
+  bool cuda_graph = false;                // needs --max-aux-streams 0 engine
+  std::set<std::string> skip_outputs;
+  int n_out_slots = 1, n_in_slots = 3;
+};
+
 class MeteorRT {
  public:
+  explicit MeteorRT(const MeteorRTOptions& opt);
+  // legacy: reads METEOR_PLUGIN_SO / METEOR_CUDAGRAPH from the environment
   MeteorRT(const std::string& enginePath,
            const std::set<std::string>& skipOutputs = {}, int nOutSlots = 1,
            int nInSlots = 3);
@@ -93,7 +109,7 @@ class MeteorRT {
   nvinfer1::ICudaEngine* eng_ = nullptr;
   nvinfer1::IExecutionContext* ctx_ = nullptr;
   cudaStream_t stream_{};
-  void* pluginHandle_ = nullptr;
+  std::vector<void*> pluginHandles_;
 
   std::map<std::string, std::vector<int64_t>> shapes_;
   std::map<std::string, nvinfer1::DataType> dtype_;
