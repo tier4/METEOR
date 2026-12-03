@@ -117,6 +117,27 @@ def make_bev_points(device, grid=None):
     return pts.view(-1, 4)                              # [G*G, 4]
 
 
+
+def ignore_box_mask(boxes, nbox, shape, device):
+    """Ignore boxes (occluded 3D boxes excluded from training and evaluation): class 9 (vehicle) / 10 (VRU). Their footprint
+    (circumscribed circle + 1 m) is set to 1 on the detection grid [B,2,DET_H,DET_W]. None when there is no ignore box."""
+    if boxes is None or not bool((boxes[..., 0] >= 8.5).any()):
+        return None
+    B, C, Hh, Ww = shape
+    m = torch.zeros(B, C, Hh, Ww, device=device)
+    ys = torch.arange(Hh, device=device, dtype=torch.float32).view(-1, 1)
+    xs = torch.arange(Ww, device=device, dtype=torch.float32).view(1, -1)
+    for bi in range(B):
+        for k in range(int(nbox[bi])):
+            cls, xe, ye, l, w = [float(v) for v in boxes[bi, k, :5]]
+            if cls < 8.5:
+                continue
+            r = (BEV_XF - xe) / DET_RES; c = (BEV_YH - ye) / DET_RES
+            rad = (0.5 * math.hypot(l, w) + 1.0) / DET_RES
+            ch = 0 if cls < 9.5 else 1
+            m[bi, ch] = torch.maximum(m[bi, ch], ((((ys - r) ** 2 + (xs - c) ** 2) <= rad ** 2).float()))
+    return m
+
 class ConvBlock(nn.Sequential):
     def __init__(self, cin, cout):
         super().__init__(nn.Conv2d(cin, cout, 3, padding=1, bias=False),
@@ -1584,6 +1605,8 @@ class DepthSegIPMNetV16(DepthSegIPMNetV14):
         for bi in range(B):
             for k in range(int(nbox[bi])):
                 cls, xe, ye, l, w, yaw = boxes[bi, k].tolist()
+                if cls >= 8.5:
+                    continue
                 # Per-GT confidence from LiDAR support. Measured on val: a GT
                 # vehicle box carries 857 LiDAR points at 0-20 m, 232 at 20-40,
                 # 59 at 40-60 and 24 at 60-80, where 13 % of the boxes have
@@ -1674,8 +1697,11 @@ class DepthSegIPMNetV16(DepthSegIPMNetV14):
                 # Boost the 25-45 m band x2, damp only past 50 m.
                 d_vru = ((1.0 + ((r > 25.0) & (r < 45.0)).float())
                          * torch.where(r > 50.0, 0.3, 1.0))
-                damp = torch.stack([torch.where(r > 40.0, float(far_w or 2.0),
-                                                1.0), d_vru])
+                _vw = torch.where(r > 40.0, float(far_w or 2.0), 1.0)
+                _w2 = getattr(self, "BOX_FAR_W2", None)
+                if _w2:
+                    _vw = torch.where(r > 55.0, float(_w2), torch.where((r > 30.0) & (r <= 40.0), 2.0, _vw))
+                damp = torch.stack([_vw, d_vru])
             elif far_w:
                 damp = torch.stack([torch.where(r > 40.0, float(far_w), 1.0),
                                     torch.where(r > 40.0, 0.2, 1.0)])
@@ -1686,6 +1712,9 @@ class DepthSegIPMNetV16(DepthSegIPMNetV14):
             damp = damp * torch.where(ye.abs() > 15.0, 0.2, 1.0)
             self._det_posw = (near * cw * damp).unsqueeze(0)
         _neg = (1 - pos) * neg_w
+        _ign = ignore_box_mask(boxes, nbox, hm.shape, hm.device)
+        if _ign is not None:
+            _neg = _neg * (1 - _ign)
         if getattr(self, "_det_sup_km", None) is not None:
             _neg = _neg * self._det_sup_km      # negatives outside the window are unsupervised too
         floss = -(pos * self._det_posw * (1 - p) ** 2 * p.log()
@@ -2241,6 +2270,9 @@ class DepthSegIPMNetV20(DepthSegIPMNetV19):
             w[2] = 1.5                     # vehicle (2.0 caused near halos)
             w[1] = 3.0                     # obstacle/unknown (cones etc.)
             w[[3, 4]] = 4.0                # 2-wheelers / pedestrians
+            for kv in os.environ.get("METEOR_OCC_CW", "").replace(";", ",").split(","):   # "cls:weight,..." (pole/sign has weight 1 and IoU ~0 although labelled in every frame)
+                if ":" in kv:
+                    w[int(kv.split(":")[0])] = float(kv.split(":")[1])
             self._occ_w = w
             yy, xx = torch.meshgrid(
                 torch.arange(occ.shape[-2], device=occ.device),
@@ -2299,7 +2331,7 @@ class DepthSegIPMNetV21(DepthSegIPMNetV20):
         for bi in range(Bn):
             for k in range(int(nbox[bi])):
                 cls, xe, ye = boxes[bi, k, 0], boxes[bi, k, 1], boxes[bi, k, 2]
-                if boxes[bi, k, 3] <= 0:
+                if boxes[bi, k, 3] <= 0 or float(cls) >= 8.5:
                     continue
                 ri = int((BEV_XF - float(xe)) / DET_RES)
                 ci = int((BEV_YH - float(ye)) / DET_RES)
