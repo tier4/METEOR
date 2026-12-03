@@ -25,11 +25,12 @@ GPU stack down to a single camera on a low-power edge accelerator.**
 [![Author](https://img.shields.io/badge/authored_by-Claude_Fable_5-cc785c)]()
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-<img src="docs/media/meteor2_inference.gif" width="880" alt="METEOR2 multi-task inference"/>
+<img src="docs/media/meteor2_inference.gif" width="880" alt="METEOR2 demo: 8 cameras, depth, BEV map with 3D boxes, 6-second ego path and 3D occupancy"/>
 
-*METEOR2 (8 cameras at 648×1152, images + ego speed only) on four of the published demo scenes,
-day and night, none of which is in its training set: metric depth for every camera, the BEV road /
-lane map with 3D boxes, and the planned ego trajectory. The METEOR2 weights are on Hugging Face
+*METEOR2, Gather form (8 cameras at 648×1152 plus ego-motion history; no HD map, LiDAR or radar) on four of the
+published demo scenes, none of which is in its training set: metric depth for every camera, the BEV road /
+lane map with 3D boxes, the ego path up to 6 s, and 3D occupancy. Faces and licence plates are blurred.
+Rendered with a development checkpoint (2026-11-24); the released weights and the full-length videos are on Hugging Face
 ([AutowareFoundation/meteor2](https://huggingface.co/AutowareFoundation/meteor2)); the published demo scenes are in the Hugging Face section below.*
 
 </div>
