@@ -21,12 +21,16 @@ def _fq():
                         qscheme=torch.per_tensor_symmetric, averaging_constant=0.01)
 
 
-def attach_qat(net, include_linear=True):
-    """Attach fake-quant to Conv2d / Linear inputs and to VTGather / GroundGather inputs (product tensors) and outputs. Returns the number attached."""
+def attach_qat(net, include_linear=True, scope=()):
+    """Attach fake-quant to Conv2d / Linear inputs and to VTGather / GroundGather inputs (product tensors) and outputs. Returns the number attached.
+    scope: optional module-name prefixes; when given, only modules under them get fake-quant
+    (e.g. a mixed-precision deployment that runs only the backbone in INT8). Empty = all modules."""
     net.qat_fq = nn.ModuleDict()
     n = 0
     for name, mod in list(net.named_modules()):
         if name == "" or name.startswith("qat_fq"):
+            continue
+        if scope and not any(name == p or name.startswith(p + ".") for p in scope):
             continue
         key = name.replace(".", "_")
         if isinstance(mod, nn.Conv2d) or (include_linear and isinstance(mod, nn.Linear)):
