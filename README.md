@@ -189,6 +189,15 @@ hf download AutowareFoundation/meteor2 --local-dir models/meteor2
 (cd models/meteor2 && sha256sum -c SHA256SUMS --ignore-missing)
 ```
 
+#### Front/back heading head and camera-subset training
+
+- **Front/back head** (`train_meteorite.py --fb-head 1|2 --fb-w 0.5`): with `--yaw2` the box head only predicts the heading *axis* (π-periodic); a 1-channel logit decides which end is the front, labelled from the GT 3 s displacement of moving vehicles (`--fb-static-yaw 1` also uses the annotated heading of static ones). `bevlane.meteorite.full_heading(reg, fb)` turns both into the full heading without `atan2`. On in-house passenger-car validation, boxes whose heading is off by more than 90° drop from 24.1 % (trajectory-based flip post-processing) to 13.8 %, and for stationary vehicles from 28.2 % to 15.1 %.
+- **ONNX**: `tools/meteor2/export_onnx_fbhead.py --ckpt X.pt --form gather|npu --out Y.onnx` adds two outputs when the checkpoint has the head: `fb_logit` [1,1,400,250] and `heading` [1,2,400,250] (sin, cos of the full heading). `METEOR_GEO_FP16SAFE=1` switches the Gather-form projection to an fp16-safe variant for TensorRT fp16 engines.
+- **Camera-subset training**: `METEOR_SUBSET_DROP=p` drops a random camera subset from `METEOR_SUBSET_LIST` (`;`-separated groups of camera indices) in a fraction p of the training samples, so one set of weights serves several rigs. `METEOR_SUBSET_SKY=0` only zeroes the image (keeps the pose), and `METEOR_SUBSET_VIS=1` stops supervising labels that no remaining camera can see (BEV rasters, risk, OCC columns -> ignore; boxes -> ignore boxes).
+- `train_meteorite.py --qat --qat-scope stem,l2,l3,l4` restricts fake-quant to modules under the given name prefixes (e.g. a mixed-precision deployment with only the backbone in INT8).
+
+All of these are off by default; without them training, inference and export behave as before.
+
 ### METEOR2 Nano — one front camera, the whole network on the accelerator
 
 METEOR2 Nano keeps the METEOR2 heads and training stack and shrinks the input to **one front camera
