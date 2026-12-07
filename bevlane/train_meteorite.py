@@ -123,6 +123,51 @@ def depth_targets(d, dev, hw=None):
 _KD_MASK = {}
 
 
+def fb_targets(ab, an, at, av, move=1.0, static_yaw=0, res=0.4, xf=80.0, yh=50.0, H=400, W=250):
+    """Front/back labels at the box-centre cells (3x3) -> (t, m) [B,1,H,W].
+    Axis a = the yaw2 axis of the GT heading folded to [-90, 90) deg (what the reg head decodes). Label 1 = the heading points along +a.
+    Moving vehicles (GT 3 s displacement > move m, roughly along the axis): label from the displacement. Static vehicles: from the
+    annotated heading only with static_yaw=1 (autolabels may flip the heading of static cars). Vehicles only; ignored boxes skipped;
+    axes within 10 deg of +-90 deg are skipped (fold ambiguity)."""
+    B = ab.shape[0]
+    t = torch.zeros(B, 1, H, W, device=ab.device); m = torch.zeros(B, 1, H, W, device=ab.device)
+    abc, atc, avc = ab.detach().float().cpu(), at.detach().float().cpu(), av.detach().float().cpu()
+    for b in range(B):
+        for k in range(int(an[b])):
+            cls, x, y, ok, g = float(abc[b, k, 0]), float(abc[b, k, 1]), float(abc[b, k, 2]), float(abc[b, k, 3]), float(abc[b, k, 5])
+            if ok <= 0 or cls >= 1.5:
+                continue
+            a = 0.5 * (math.remainder(2.0 * g, 2 * math.pi))
+            if a >= math.pi / 2: a -= math.pi
+            if abs(a) > math.radians(80):
+                continue
+            lab = None
+            if float(avc[b, k, 5]) > 0:
+                dx, dy = float(atc[b, k, 5, 0]), float(atc[b, k, 5, 1]); n = math.hypot(dx, dy)
+                if n > move:
+                    c = (dx * math.cos(a) + dy * math.sin(a)) / n
+                    if abs(c) >= 0.5:
+                        lab = 1.0 if c > 0 else 0.0
+            if lab is None and static_yaw:
+                lab = 1.0 if math.cos(g - a) > 0 else 0.0
+            if lab is None:
+                continue
+            r, c_ = int((xf - x) / res), int((yh - y) / res)
+            r0, r1, c0, c1 = max(r - 1, 0), min(r + 2, H), max(c_ - 1, 0), min(c_ + 2, W)
+            if r0 >= r1 or c0 >= c1:
+                continue
+            t[b, 0, r0:r1, c0:c1] = lab; m[b, 0, r0:r1, c0:c1] = 1.0
+    return t, m
+
+
+def fb_loss(fb, ab, an, at, av, move=1.0, static_yaw=0):
+    """Masked BCE of the front/back logit against fb_targets."""
+    t, m = fb_targets(ab, an, at, av, move, static_yaw, H=fb.shape[-2], W=fb.shape[-1])
+    if float(m.sum()) == 0:
+        return fb.sum() * 0.0
+    return (F.binary_cross_entropy_with_logits(fb, t, reduction="none") * m).sum() / m.sum()
+
+
 def _teacher_reg_yaw2(t_reg):
     """Convert the teacher (METEOR line) reg yaw channels (4=sin θ, 5=cos θ) to (sin 2θ, cos 2θ) to match a --yaw2 student."""
     t = t_reg.float().clone()
@@ -269,6 +314,8 @@ def losses(net, out, batch, dev, args):
             net, out["traj"][sel], ab[sel], an[sel], at[sel], av[sel])
         ls["stat"] = args.stat_w * DON.stat_loss(
             out["stationary"].float()[sel], ab[sel], an[sel], at[sel], av[sel])
+        if getattr(args, "fb_head", 0) and "fb" in out:
+            ls["fb"] = args.fb_w * fb_loss(out["fb"].float()[sel], ab[sel], an[sel], at[sel], av[sel], args.fb_move, args.fb_static_yaw)
     if "kdn_hm" in out and float(out["kdn_ok"].sum()) > 0:
         s_hm = M._front_crop(out["hm"].float())[:, :2]
         tp = out["kdn_hm"][:, :2].float().sigmoid(); okm = out["kdn_ok"].view(-1, 1, 1, 1) * out["kdn_hm"][:, 2:3].float()
@@ -586,6 +633,7 @@ def main():
     ap.add_argument("--route-map", "--ae2e", type=int, default=0, help="route / map conditioned variant: add ego-motion history + HD-map / route raster inputs (dataset.rmap_inputs, METEOR_RMAP=1)")
     ap.add_argument("--ego-acc", type=int, default=0, help="add the current acceleration (GT acc, CAN-equivalent) as an ego_mlp input")
     ap.add_argument("--qat", type=int, default=0, help="fake-quant training: step at which to enable it (0 = off); observe only before that")
+    ap.add_argument("--qat-scope", default="", help="comma-separated module-name prefixes that get fake-quant (empty = all), e.g. stem,l2,l3,l4 for a mixed-precision deployment that runs only the backbone in INT8")
     ap.add_argument("--qat-linear", type=int, default=1, help="1 = fake-quant also on Linear inputs (default), 0 = convolutions and the Gather lift only")
     ap.add_argument("--sparse-24", action="store_true", help="2:4 mask training (SP24_DENSE layers stay dense)")
     ap.add_argument("--sparse-nm", type=int, default=0, help="N:4 mask training, zeros per group of 4 (1 = 25%%, 2 = 50%% (= --sparse-24), 3 = 75%%); 0 = off")
@@ -663,6 +711,10 @@ def main():
     ap.add_argument("--kd-seg-w", type=float, default=0.0); ap.add_argument("--kd-seg-tau", type=float, default=1.0)
     ap.add_argument("--kd-box-w", type=float, default=0.0, help="far-box distillation weight (0 = off)")
     ap.add_argument("--kd-box-rmin", type=float, default=30.0, help="minimum range for distillation [m] (only within |y| <= 15 m)")
+    ap.add_argument("--fb-head", type=int, default=0, help="box front/back head (0 = off, 1 = 1x1 on the det tower, 2 = own tower): yaw2 axis -> full heading")
+    ap.add_argument("--fb-w", type=float, default=0.5, help="front/back BCE weight")
+    ap.add_argument("--fb-move", type=float, default=1.0, help="label from the GT 3 s displacement when it is longer than this (m)")
+    ap.add_argument("--fb-static-yaw", type=int, default=0, help="1: also label static boxes from the annotated heading (only for data with a reliable heading)")
     ap.add_argument("--det-head", type=int, default=0, help="width of a dedicated box head (0 = plain 1x1 only; can be grafted function-preservingly)")
     ap.add_argument("--paint-seg", default="", help="PointPainting (as in the METEOR line): append seg2d class probabilities to ctx before the lift (e.g. 2,3,4,5,6,7,8,13)")
     ap.add_argument("--det2d-w", type=float, default=0.0, help="2D box (hm2d/reg2d, 1/8) auxiliary loss weight (like bbox2d_w of the METEOR line); 0 = untrained")
@@ -835,6 +887,7 @@ def main():
     if args.head_c: M.HEAD_C = args.head_c
     M.GIPM = args.gipm
     M.DET_HEAD = args.det_head
+    M.FB_HEAD = args.fb_head
     M.CAMW = args.cam_w
     M.EGO_GSCALE = args.ego_gscale
     M.OCC_GSCALE = args.occ_gscale
@@ -977,7 +1030,7 @@ def main():
         if rank == 0:
             print(f"[sparse-{sp_zeros}:4 = {25 * sp_zeros}%] {len(sp_pairs)} tensors masked, {n_dn} dense" + (f"; {max(1, sp_zeros - 1)}:4 for the first {args.sparse_ramp_steps} steps" if sp_final else ""), flush=True)
     if args.qat:
-        n_fq = RT.attach_qat(net, include_linear=bool(args.qat_linear))
+        n_fq = RT.attach_qat(net, include_linear=bool(args.qat_linear), scope=tuple(x for x in args.qat_scope.split(",") if x))
         if rank == 0:
             print(f"[qat] {n_fq} fake-quant points (conv{'/linear' if args.qat_linear else ''} inputs + gather lift in/out); enable at step {args.qat}", flush=True)
     if ddp:
