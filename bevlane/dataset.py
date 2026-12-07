@@ -568,6 +568,55 @@ class BevLaneDataset(Dataset):
         self._fovcache[s] = (_vis(0.0), _vis(1.0))
         return self._fovcache[s]
 
+    def _vis_rig(self, s, gone):
+        """METEOR_SUBSET_VIS=1: per-sample visibility of the BEV grid from the cameras that still carry an image.
+        Returns None when the sample uses the scene's full rig (no camera of the scene was switched off: nothing is masked, as before),
+        else (ground, mid, ground04): bool [800,500] at z = 0 (road surface -> dense rasters / OCC columns) and z = 1 m (object
+        mid-height -> box targets), same test as _fov_front (cell centre inside the image of at least one active camera, more than
+        0.3 m in front of it; no occlusion, no range limit), and the ground mask on the 0.4 m grid [400,250] (a cell counts as visible
+        when any of its four 0.2 m cells is). Uses the scene's real poses (self.calib), not the sky pose of a dropped camera.
+        Cached per (scene, frozenset(active cameras)), bounded to 64 entries per worker."""
+        sel = self.cam_sel if self.cam_sel is not None else range(min(self.n_cams, len(CAMS)))
+        have = set(sel) - set(self.absent.get(s, ()))
+        act = frozenset(have - set(gone))
+        if len(act) == len(have):
+            return None
+        vc = self.__dict__.setdefault("_viscache", {})
+        key = (s, act)
+        if key in vc:
+            return vc[key]
+        K, Tc = self.calib[s]
+        H, W = [int(round(v * float(self.img_scale))) for v in self.hw[s]]   # K is already x img_scale (see _fov_front)
+        gx = (80.0 - (np.arange(800, dtype=np.float32) + 0.5) * 0.2)[:, None]
+        gy = (50.0 - (np.arange(500, dtype=np.float32) + 0.5) * 0.2)[None, :]
+        vis = [np.zeros((800, 500), bool), np.zeros((800, 500), bool)]
+        for ci in sorted(act):
+            K0, T0 = K[ci], Tc[ci]
+            for zi, z in enumerate((0.0, 1.0)):
+                X = T0[0, 0] * gx + T0[0, 1] * gy + (T0[0, 2] * z + T0[0, 3])
+                Y = T0[1, 0] * gx + T0[1, 1] * gy + (T0[1, 2] * z + T0[1, 3])
+                Z = T0[2, 0] * gx + T0[2, 1] * gy + (T0[2, 2] * z + T0[2, 3])
+                Zc = np.maximum(Z, 1e-6)
+                u = K0[0, 0] * X / Zc + K0[0, 2]
+                v = K0[1, 1] * Y / Zc + K0[1, 2]
+                vis[zi] |= (Z > 0.3) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        if len(vc) >= 64:
+            vc.pop(next(iter(vc)))
+        vc[key] = (vis[0], vis[1], vis[0].reshape(400, 2, 250, 2).any(3).any(1))
+        return vc[key]
+
+    @staticmethod
+    def _vis_hide(vis, boxes, n):
+        """METEOR_SUBSET_VIS: indices k < n of the boxes [K,6] (cls, x, y, l, w, yaw) that are real positives (cls < 8.5, l > 0)
+        with the centre in a BEV cell that is NOT visible in `vis` [800,500]. Centres outside the grid are left alone (never a target)."""
+        if n <= 0:
+            return np.zeros(0, np.int64)
+        r = np.floor((80.0 - boxes[:n, 1]) / 0.2).astype(np.int64); c = np.floor((50.0 - boxes[:n, 2]) / 0.2).astype(np.int64)
+        inb = (r >= 0) & (r < 800) & (c >= 0) & (c < 500) & (boxes[:n, 0] < 8.5) & (boxes[:n, 3] > 0)
+        hid = np.zeros(n, bool)
+        hid[inb] = ~vis[r[inb], c[inb]]
+        return np.where(hid)[0]
+
     def __len__(self):
         return len(self.items)
 
@@ -603,18 +652,24 @@ class BevLaneDataset(Dataset):
             gone |= set(range(len(CAMS)))
         if os.environ.get("METEOR_SKY_CAMS"):
             gone |= {int(x) for x in os.environ["METEOR_SKY_CAMS"].split(",") if x}
-        _sd = float(os.environ.get("METEOR_SUBSET_DROP", "0") or 0)
-        if _sd > 0 and self.augment and np.random.rand() < _sd:
+        _sd = float(os.environ.get("METEOR_SUBSET_DROP", "0") or 0)       # training-time camera-subset drop: with probability _sd drop a random subset
+        if _sd > 0 and self.augment and np.random.rand() < _sd:            #   (METEOR_SUBSET_LIST, ';'-separated groups of CAMS indices) so one set of weights serves any subset
             _subs = [[int(x) for x in g.split(",") if x] for g in os.environ.get("METEOR_SUBSET_LIST", "7;6,7;3,4,5,7;1,2,3,4,5,7;1,2,3,4,5,6,7").split(";")]
             _pick = set(_subs[np.random.randint(len(_subs))]) - gone
             if _pick:
                 gone |= _pick
                 Tc = Tc.copy()
-                for ci in _pick:
+                # METEOR_SUBSET_SKY=0: keep the pose and only zero the image, which is what a rig that really lacks the camera
+                # gets in training and inference (unless METEOR_ABSENT_SKY is set). Default 1: also move the camera to the sky.
+                for ci in (_pick if os.environ.get("METEOR_SUBSET_SKY", "1") != "0" else ()):
                     Te = np.eye(4, dtype=np.float32); Te[2, 3] = 1000.0
                     Tc[ci] = np.linalg.inv(Te)
         if self.cam_drop and 7 not in gone and np.random.rand() < self.cam_drop:
             gone.add(7)
+        # METEOR_SUBSET_VIS=1 (opt-in; unset = unchanged): when a camera of the scene's rig is switched off for this sample (subset drop,
+        # METEOR_ABSENT_CAMS, METEOR_SKY_CAMS, cam_drop), the labels no remaining camera can see are not supervised: BEV raster / risk / OCC
+        # columns -> ignore, boxes with an invisible centre -> ignore boxes (cls 9 / 10). None = full rig = nothing masked. See _vis_rig.
+        _vis = self._vis_rig(s, gone) if os.environ.get("METEOR_SUBSET_VIS", "0") == "1" else None
         for ci, c in enumerate(CAMS):
             if self.cam_sel is not None:
                 if ci not in self.cam_sel:
@@ -714,6 +769,8 @@ class BevLaneDataset(Dataset):
             m_ = np.full_like(gt, 255)
             sub_ = gt[r0:r1, c0:c1].copy(); sub_[~g_vis] = 255      # laterally invisible ground -> ignore
             m_[r0:r1, c0:c1] = sub_; gt = m_
+        if _vis is not None and gt is not None and gt.shape == (800, 500):              # METEOR_SUBSET_VIS: ground not seen by any remaining camera -> ignore
+            gt = gt.copy(); gt[~_vis[0]] = 255
         # copy K/Tc: they are cached/shared per scene -> from_numpy on shared
         # storage breaks the DataLoader shared-memory collate ("not resizable")
         # n_cams < len(CAMS) DROPS the tail of the camera list rather than
@@ -782,6 +839,8 @@ class BevLaneDataset(Dataset):
                 mb_ = np.zeros_like(bx)
                 sb_ = bx[r0:r1, c0:c1].copy(); sb_[~v_vis] = 0
                 mb_[r0:r1, c0:c1] = sb_; bx = mb_
+            if _vis is not None and bx.shape == (800, 500):          # METEOR_SUBSET_VIS: this raster has no ignore value (box_loss is a plain CE) ->
+                bx = bx.copy(); bx[~_vis[1]] = 0                     #   same as front_mask: object cells not visible at mid height become background
             out.append(torch.from_numpy(bx.astype(np.int64)))
         if self.with_boxdet:
             try:
@@ -793,6 +852,9 @@ class BevLaneDataset(Dataset):
             pad = np.zeros((KMAX, 6), np.float32)
             nb = min(len(bp), KMAX)
             pad[:nb] = bp[:nb]
+            if _vis is not None:                                     # METEOR_SUBSET_VIS: centre not visible at mid height -> ignore box (9 vehicle / 10 VRU):
+                _h = self._vis_hide(_vis[1], pad, nb)                #   no positive, and no negative on its footprint (model.ignore_box_mask)
+                pad[_h, 0] = np.where(pad[_h, 0] < 1.5, 9.0, 10.0)
             out.append(torch.from_numpy(pad))
             # -1 = "this scene has NO box annotation", so the detector losses
             # can skip it instead of learning "no objects in this domain".
@@ -824,6 +886,11 @@ class BevLaneDataset(Dataset):
                 ab = np.zeros((64, 6), np.float32); an = 0
                 at = np.zeros((64, 6, 2), np.float32)
                 av = np.zeros((64, 6), np.float32)
+            if _vis is not None and an > 0:                          # METEOR_SUBSET_VIS: centre not visible at mid height -> ignore box (cls 9 vehicle / 10 VRU:
+                _h = self._vis_hide(_vis[1], ab, min(an, len(ab)))   #   build_det_targets / build_traj_targets skip it, boxdet_loss drops the negatives on its
+                if len(_h):                                          #   footprint) and no future (tvalid 0 -> traj_loss / stat_loss skip it). The count stays.
+                    ab = ab.copy(); av = av.copy()
+                    ab[_h, 0] = np.where(ab[_h, 0] < 1.5, 9.0, 10.0); av[_h] = 0
             out.append(torch.from_numpy(ab.astype(np.float32)))
             out.append(torch.tensor(-1 if s in self.nobox else an,
                                     dtype=torch.int64))   # -1 = unannotated
@@ -944,6 +1011,8 @@ class BevLaneDataset(Dataset):
                 oc = np.load(os.path.join(self.root, s, f["occ"]))["occ"]
             except Exception:                 # not extracted yet -> all ignore
                 oc = np.full((16,) + tuple(int(v) for v in os.environ.get("METEOR_OCC_SHAPE", "200,200").split(",")), 255, np.uint8)
+            if _vis is not None and oc.shape[-2:] == (200, 200):     # METEOR_SUBSET_VIS: OCC cell (r, c) = x 40 - 0.4 r, y 40 - 0.4 c (extract_occ.py) = BEV 0.4 m
+                oc = oc.copy(); oc[:, ~_vis[2][100:300, 25:225]] = 255   #   cell (100 + r, 25 + c); a column whose ground is not visible -> unknown at every height
             out.append(torch.from_numpy(oc.astype(np.int64)))
         if self.with_tl:
             # [1] int64 state: 0 none / 1 green / 2 yellow / 3 red; 255 = no GT
@@ -970,6 +1039,8 @@ class BevLaneDataset(Dataset):
                     r = arr[fi].astype(np.float32) / 255.0
             except Exception:
                 pass
+            if _vis is not None:                                     # METEOR_SUBSET_VIS: -1 = no label (the risk loss uses r >= 0)
+                r = r.copy(); r[~_vis[2]] = -1.0
             out.append(torch.from_numpy(r))
         if self.with_lanegraph:
             # pts [24,12,2], cls [24] (255 empty), n, adj [24,24]
@@ -1013,6 +1084,14 @@ class BevLaneDataset(Dataset):
                 ni = min(int(z[2][fi]), k - nv) if z[2] is not None else 0
                 # packed: low byte = positives, high byte = ignore entries
                 # that follow them in uc (occluded blobs, v3 GT)
+                if _vis is not None and nv > 0:                      # METEOR_SUBSET_VIS: positives with an invisible centre join the ignore entries
+                    _ok = np.ones(nv, bool)                          #   that follow the positives (unk_loss: ignore disk, no negative loss)
+                    _r = np.floor((80.0 - uc[:nv, 0]) / 0.2).astype(np.int64); _c = np.floor((50.0 - uc[:nv, 1]) / 0.2).astype(np.int64)
+                    _in = (_r >= 0) & (_r < 800) & (_c >= 0) & (_c < 500)
+                    _ok[_in] = _vis[1][_r[_in], _c[_in]]
+                    if not _ok.all():
+                        uc[:nv + ni] = np.concatenate([uc[:nv][_ok], uc[:nv][~_ok], uc[nv:nv + ni]])
+                        ni = min(ni + int((~_ok).sum()), 255); nv = int(_ok.sum())
                 un = nv + (ni << 8)
             out.append(torch.from_numpy(uc))
             out.append(torch.tensor(un, dtype=torch.int64))
@@ -1030,6 +1109,8 @@ class BevLaneDataset(Dataset):
                     um[um == 2.0] = -1.0
                 except Exception:
                     pass
+            if _vis is not None and um.shape == (400, 250):          # METEOR_SUBSET_VIS: -1 = don't care (unk_dense_loss uses mask >= 0)
+                um = um.copy(); um[~_vis[2]] = -1.0
             out.append(torch.from_numpy(um))
         if self.with_lidarbev:
             lb = np.zeros((4, 400, 250), np.float32)
