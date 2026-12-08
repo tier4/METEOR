@@ -74,6 +74,8 @@ GIPM_C = 32
 # Dedicated box head width (0 = none). Without it hm/reg are plain 1x1 convs on the shared BEV feature m
 # (no dedicated layers, shared receptive field).
 DET_HEAD = 0
+FB_HEAD = 0         # box front/back head: 0 = off, 1 = 1x1 conv on the det tower (or the fused BEV), 2 = own small tower on the fused BEV.
+                    # Logit of P(heading = the yaw2 axis direction); full heading = axis or axis + 180 deg (see full_heading)
 # Confidence-weighted camera fusion: weighted average with a per-camera, per-(depth bin, column) confidence e = exp(q).
 # A plain average dilutes sharp tele-camera evidence with blurry wide-angle evidence. The q 1x1 conv is zero-initialised
 # (starts as the plain average).
@@ -168,6 +170,7 @@ def gg_grid():
 
 
 PROJ = "pinhole"     # camera projection of the lift: "pinhole" or "cyl" (cylindrical images: column = azimuth, row = elevation, depth = horizontal range)
+GEO_FP16SAFE = os.environ.get("METEOR_GEO_FP16SAFE", "0") == "1"   # opt-in fp16-safe pinhole projection (TensorRT fp16 export); off = unchanged
 REF_RIG = os.environ.get("METEOR_REF_RIG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ref_rig_drs.npz")
 
 
@@ -1053,6 +1056,12 @@ class METEORite(nn.Module):
                 self.hm_x, self.reg_x = nn.Conv2d(DET_HEAD, 2, 1), nn.Conv2d(DET_HEAD, 6, 1)
                 for c in (self.hm_x, self.reg_x):
                     nn.init.zeros_(c.weight); nn.init.zeros_(c.bias)
+            if FB_HEAD == 1:                                         # front/back logit: 1x1 on the det tower (or the fused BEV); zero init = undecided
+                self.fb = nn.Conv2d(DET_HEAD if DET_HEAD else BCF, 1, 1)
+                nn.init.zeros_(self.fb.weight); nn.init.zeros_(self.fb.bias)
+            elif FB_HEAD >= 2:                                       # own tower on the fused BEV
+                self.fb = nn.Sequential(conv_bn(BCF, 64), ResBlock(64), ResBlock(64, d=2), nn.Conv2d(64, 1, 1))
+                nn.init.zeros_(self.fb[-1].weight); nn.init.zeros_(self.fb[-1].bias)
             self.stationary, self.risk = nn.Conv2d(BCF, 1, 1), nn.Conv2d(BCF, 1, 1)
             self.traj = nn.Sequential(conv_bn(BCF, 64), nn.Conv2d(64, 39, 1))
         self.occ_on = bool(OCC_HEAD)
@@ -1489,8 +1498,12 @@ class METEORite(nn.Module):
         if self.training and BOX_GSCALE != 1.0:
             m = _GradScale.apply(m, BOX_GSCALE)
         if not self.det_head:
+            if getattr(self, "fb", None) is not None:
+                self._fb_out = self.fb(m)
             return self.hm(m), self.reg(m)
         d = self.det(m)
+        if getattr(self, "fb", None) is not None:
+            self._fb_out = self.fb(d) if FB_HEAD == 1 else self.fb(m)
         return self.hm(m) + self.hm_x(d), self.reg(m) + self.reg_x(d)
 
     def _up_lane(self, x):
@@ -1614,6 +1627,13 @@ class METEORite(nn.Module):
             u = ((fx * torch.atan2(X, Z) + cx) + 0.5) / FS - 0.5
             v_px = fy * Y / Zs + cy
             front = (rho > D_MIN) & (v_px >= 0) & (v_px < IMG_H)
+        elif GEO_FP16SAFE:                                          # opt-in (METEOR_GEO_FP16SAFE=1, ONNX export for TensorRT fp16):
+            # fx * X / Zs can exceed 65504 in fp16 (tele fx x |X| with Zs >= D_MIN) -> inf -> NaN through GridSample.
+            # Same value for every cell that can be valid: divide first, clamp the ray slope (|X/Z| > 8 is far outside every image),
+            # and clamp the sampling grid to [-2, 2] (invalid cells are multiplied by valid = 0 anyway).
+            Zs = Z.clamp(min=D_MIN)
+            u = ((fx * (X / Zs).clamp(-8.0, 8.0) + cx) + 0.5) / FS - 0.5
+            front = Z > D_MIN
         else:
             Zs = Z.clamp(min=D_MIN)
             u = ((fx * X / Zs + cx) + 0.5) / FS - 0.5              # feature column
@@ -1622,6 +1642,8 @@ class METEORite(nn.Module):
         b = (Zs.log() - _m.log(D_MIN)) / ((_m.log(D_MAX) - _m.log(D_MIN)) / (D - 1))
         valid = (front & (u >= 0) & (u <= FW - 1) & (b >= 0) & (b <= D - 1)).float()
         grid = torch.stack([u / (FW - 1) * 2 - 1, b / (D - 1) * 2 - 1], -1).view(B * N, G2, 1, 2)
+        if GEO_FP16SAFE:
+            grid = grid.clamp(-2.0, 2.0)
         # at 0.2 m (BEV2) BN*C*G2 exceeds 2^31 and cuDNN returns NOT_SUPPORTED -> split per sample
         if self.cam_w:
             E = self.camw(P4).clamp(-CAMW_CLIP, CAMW_CLIP).exp()                   # [BN,1,D,U]
@@ -1696,6 +1718,9 @@ class METEORite(nn.Module):
             st, rk, tj = _front_pad(st, -20.0), _front_pad(rk, -20.0), _front_pad(tj, 0.0)   # risk is a logit (avoid a p=0.5 band)
             if self.rowband is None and self.polar is None:         # row-band / polar lift distillation (bev_lr/bev_geo, g_lr/g_geo) uses the internal grid in the loss
                 extra = {k: v for k, v in extra.items() if k not in ("bev_lr", "bev_geo", "g_lr", "g_geo")} if extra else extra
+        if getattr(self, "fb", None) is not None and getattr(self, "_fb_out", None) is not None and self.polar is None:
+            extra = dict(extra, fb=_front_pad(self._fb_out, 0.0) if BEV_FRONT else self._fb_out)   # [B,1,400,250] front/back logit
+            self._fb_out = None
         return {**extra, "lane": lane, "hm": hm, "reg": reg,
                 "stationary": st, "risk": rk, "traj": tj,
                 "ego": ego, "tl": self.tl(g),
@@ -2027,6 +2052,17 @@ def lane_bias(lane):
     return lane
 
 
+def full_heading(reg, fb):
+    """(sin θ, cos θ) of the full box heading from the yaw2 reg channels (sin 2θ, cos 2θ) and the front/back logit fb [B,1,H,W].
+    Export-friendly (no atan2): axis θa in [-90°, 90°): cos θa = sqrt((1 + c2) / 2) >= 0, sin θa = sign(s2) sqrt((1 - c2) / 2);
+    flipped by 180° where fb < 0. Returns [B,2,H,W]."""
+    s2, c2 = reg[:, 4:5].float(), reg[:, 5:6].float()
+    n = torch.sqrt(s2 * s2 + c2 * c2).clamp(min=1e-6); s2, c2 = s2 / n, c2 / n
+    ca = torch.sqrt(((1 + c2) * 0.5).clamp(min=0)); sa = torch.where(s2 >= 0, 1.0, -1.0) * torch.sqrt(((1 - c2) * 0.5).clamp(min=0))
+    sg = torch.where(fb.float() >= 0, 1.0, -1.0)
+    return torch.cat([sa * sg, ca * sg], 1)
+
+
 def reg_half_angle(reg):
     """YAW2 ckpt: convert the reg yaw channels (sin 2θ, cos 2θ) back to (sin θ', cos θ') (θ' in [-90°, 90°); the tracker
     resolves front/back from motion). Identity when YAW2=0. Used only by inference adapters (MiteEval / demos), never
@@ -2128,6 +2164,8 @@ def load_mite_eval(path, device="cuda", verbose=True):
     global NECK_C, HEAD_C
     NECK_C = a.get("neck_c") or _DEF["NECK_C"]
     HEAD_C = a.get("head_c") or _DEF["HEAD_C"]
+    global FB_HEAD
+    FB_HEAD = int(a.get("fb_head", 0) or 0)
     global GIPM, DET_HEAD, BEV2, BEV2_C02, BEV2_DW, CAMW, PAINT_CLS, HEAD_V2, LIFT_LR, LR_BLK, LR_RANK, GLR_BLK, GLR_RANK, EGO_GAP
     GIPM = bool(a.get("gipm", False))
     LIFT_LR = int(a.get("lift_lr", 0) or 0)
