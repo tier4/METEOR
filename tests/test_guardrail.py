@@ -101,6 +101,17 @@ def test_detection_inside_the_ego_body_is_ignored():
     assert run(straight(2.0), [lead(5.8)], 1.0)["verdict"] == "VETO"
 
 
+def test_agents_that_run_into_the_ego_are_not_a_reason_to_stop():
+    fwd = lambda v: np.array([[v * 0.5 * (i + 1), 0.0] for i in range(6)], np.float32)
+    # a follower 7 m behind closes in at 4 m/s while the ego rolls at 1 m/s
+    assert run(straight(3.0), [lead(-7.0)], 1.0, offs=[fwd(4.0)])["verdict"] == "OK"
+    # a vehicle passing close alongside (box noise makes the sides touch)
+    assert run(straight(9.0), [lead(-2.0, y=-1.9)], 3.0, offs=[fwd(5.0)])["verdict"] == "OK"
+    # the same vehicle cutting in ahead of the ego is still a conflict
+    cut = np.array([[2.0 * 0.5 * (i + 1), 1.9 * min((i + 1) / 3.0, 1.0)] for i in range(6)], np.float32)
+    assert run(straight(15.0), [lead(7.0, y=-1.9)], 5.0, offs=[cut])["verdict"] == "VETO"
+
+
 def test_moving_lead_uses_its_forecast():
     off = np.array([[2.5 * (i + 1), 0.0] for i in range(6)], np.float32)   # 5 m/s
     assert run(straight(15.0), [lead(12.0)], 5.0, offs=[off])["verdict"] == "OK"

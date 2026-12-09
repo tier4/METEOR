@@ -184,6 +184,8 @@ def check_path(path, occ_pred, dets, det_offs, tl_probs, lane_argmax, v0,
         offp = np.concatenate([[[0.0, 0.0]], np.asarray(off, np.float32).reshape(6, 2)], 0)
         agents.append((int(cls), xe, ye, l, w, yaw, offp))
     conflict_box = None
+    mid = 0.5 * (front - rear)           # middle of the ego body, from the rear axle
+    rear_hit = set()
     nsub = int(round(0.5 / DT_SUB))
     for j in range(1, 6 * nsub + 1):
         i = (j + nsub - 1) // nsub               # segment end waypoint (1..6)
@@ -191,10 +193,23 @@ def check_path(path, occ_pred, dets, det_offs, tl_probs, lane_argmax, v0,
         p = pts[i - 1] + f * (pts[i] - pts[i - 1])
         ego = _box(float(p[0]), float(p[1]), hd[i - 1], front + MARGIN_LON,
                    rear + MARGIN_LON, hw + MARGIN_LAT)
-        for cls, xe, ye, l, w, yaw, offp in agents:
+        hc, hs = math.cos(hd[i - 1]), math.sin(hd[i - 1])
+        for k, (cls, xe, ye, l, w, yaw, offp) in enumerate(agents):
             o = offp[i - 1] + f * (offp[i] - offp[i - 1])
             bx, by = xe + float(o[0]), ye + float(o[1])
+            # An agent whose centre is behind the middle of the ego body is one
+            # that runs into the ego (a follower closing in, a vehicle passing
+            # alongside): stopping does not avoid it, so it is not a reason to
+            # veto. A lead vehicle or a cut-in is always ahead of that line.
+            # Once it has touched the ego that way it stays ignored (its
+            # forecast may carry it on through the ego).
+            if k in rear_hit:
+                continue
             box = _box(bx, by, yaw, l / 2, l / 2, w / 2)
+            if hc * (bx - float(p[0])) + hs * (by - float(p[1])) < mid:
+                if _overlap(ego, box):
+                    rear_hit.add(k)
+                continue
             if _overlap(ego, box):
                 nm = {0: "veh", 1: "vru", 2: "unk"}.get(cls, "?")
                 events.append((f"COLLISION {nm} t={j * DT_SUB:.1f}s "
