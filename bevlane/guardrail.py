@@ -303,11 +303,12 @@ class GuardState:
       conflict distance.
     * Observed motion: agents are tracked for `track_s` seconds (nearest
       neighbour, straight-line ego compensation). When the forecast says an
-      agent stays put but it has visibly moved, its forecast is replaced by
-      a constant-velocity extrapolation of the observed motion. This removes
-      the false VETO when a lead vehicle pulls away from a standstill. Only
-      used while the ego is slower than `v_track` (the ego compensation
-      ignores rotation).
+      a vehicle ahead in the ego corridor stays put but it has visibly moved
+      forward, its forecast is replaced by a constant-velocity extrapolation
+      of the observed motion. This removes the false VETO when a lead vehicle
+      pulls away from a standstill. It can only relax the check, never add a
+      conflict, and is used only while the ego is slower than `v_track` (the
+      ego compensation ignores rotation).
 
     Call `step` once per frame with the same arguments as `check_path`, plus
     the frame time `t` in seconds (or rely on the constant `dt`)."""
@@ -329,6 +330,7 @@ class GuardState:
     def _observe(self, dets, det_offs, v0):
         """Update the tracks; return det_offs with observed motion applied."""
         out, used = [], set()
+        front = (self.footprint or (EGO_FRONT,))[0]
         for d, off in zip(dets, det_offs):
             cls, xw, yw = int(d[0]), float(d[2]) + self.odo, float(d[3])
             best, bd = None, 2.0
@@ -350,14 +352,16 @@ class GuardState:
             off = np.asarray(off, np.float32).reshape(6, 2)
             span = self.t - hist[0][0]
             mx, my = xw - hist[0][1], yw - hist[0][2]
-            if v0 < self.v_track and span >= 0.3 and math.hypot(mx, my) >= 0.5 \
+            # Only ever relaxes the check, and only for the case it is meant for:
+            # a vehicle ahead in the ego corridor that is pulling away. Tracks
+            # are too noisy (id switches between neighbours, box jitter) to add
+            # conflicts from them: on real drives that produced false vetoes
+            # for pedestrians and for vehicles beside / behind the ego.
+            if cls == 0 and v0 < self.v_track and span >= 0.3 and mx >= 0.5 \
+                    and abs(my) < 0.5 * mx and float(d[2]) > front and abs(float(d[3])) < 2.0 \
                     and float(np.linalg.norm(off[-1])) < 1.0:
-                vx, vy = mx / span, my / span
-                sp = math.hypot(vx, vy)
-                if sp > 15.0:
-                    vx, vy = vx * 15.0 / sp, vy * 15.0 / sp
-                off = np.array([[vx * 0.5 * (i + 1), vy * 0.5 * (i + 1)]
-                                for i in range(6)], np.float32)
+                vx = min(mx / span, 15.0)
+                off = np.array([[vx * 0.5 * (i + 1), 0.0] for i in range(6)], np.float32)
             out.append(off)
         self.tracks = [tr for k, tr in enumerate(self.tracks)
                        if k in used or self.t - tr[1][-1][0] <= 0.5]

@@ -146,6 +146,17 @@ def test_start_behind_a_lead_that_pulls_away():
     assert set(v) == {"VETO"}, v
 
 
+def test_observed_motion_never_adds_a_conflict():
+    path = straight(6.0)
+    for det_fn in (lambda k: (1, 0.9, 9.0, 4.0 - 0.3 * k, 0.6, 0.6, 0.0),      # pedestrian stepping toward the lane
+                   lambda k: (0, 0.9, -3.0 + 0.3 * k, 1.5, 4.6, 1.8, 0.0),     # vehicle coming up from behind, beside the ego
+                   lambda k: (0, 0.9, 14.0 - 0.3 * k, 0.0, 4.6, 1.8, 0.0)):    # vehicle ahead that rolls back
+        gs = GuardState(release_s=0.0, dt=0.2)
+        for k in range(8):
+            d = det_fn(k)
+            assert gs.step(path, None, [d], [Z], TL, ROAD, 1.5)["verdict"] == run(path, [d], 1.5)["verdict"], (k, d)
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):
