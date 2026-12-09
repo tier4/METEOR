@@ -4,9 +4,12 @@
 Same topics, frames and messages as scene_player.py:
   /sensing/camera/camera{i}/image_rect_color  sensor_msgs/Image rgb8 768x432
   /sensing/camera/camera{i}/camera_info        K from manifest.json, frame meteor_cam{i}
-  /vehicle/status/velocity_status              VelocityReport (ego_motion.npz v0)
+  /vehicle/status/velocity_status              VelocityReport (ego_motion.npz v0; heading_rate = backward yaw difference)
+  /localization/kinematic_state                Odometry map -> base_link (ego_motion.npz pose x, y, yaw; twist v0, heading_rate):
+                                               the ego-motion history of METEOR2 (ego_hist, acc) is built from it
   /tf_static                                   base_link -> meteor_cam{i} (manifest T_ego_cam), transient_local
   /sensing/lidar/concatenated/pointcloud       PointCloud2 x,y,z in base_link, rebuilt from lidar_bev/NNNN.npz
+                                               (not with --no-lidar; METEOR2 ignores it, kept for visualization)
 The demo scenes hold no raw LiDAR, only the 4-channel raster; cloud_from_raster() emits points at cell
 centres whose re-raster (count, max z, mean z, occupancy) equals the stored raster up to its fp16 rounding.
 Frames are spaced 1/--rate s. All messages of one frame share one header stamp; in each frame the
@@ -24,6 +27,7 @@ import rosbag2_py
 from autoware_vehicle_msgs.msg import VelocityReport
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import TransformStamped
+from nav_msgs.msg import Odometry
 from rclpy.serialization import serialize_message
 from sensor_msgs.msg import CameraInfo, Image
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
@@ -66,10 +70,12 @@ def main():
     p.add_argument("--rate", type=float, default=5.0, help="frame rate of the bag, Hz")
     p.add_argument("--start", type=int, default=0, help="first manifest frame list index")
     p.add_argument("--count", type=int, default=0, help="number of frames, 0 = all")
+    p.add_argument("--no-lidar", action="store_true", help="omit the point cloud (camera-only models, e.g. METEOR2)")
     a = p.parse_args()
 
     man = json.load(open(os.path.join(a.scene, "manifest.json")))
-    v0 = np.load(os.path.join(a.scene, "ego_motion.npz"))["v0"]
+    em = np.load(os.path.join(a.scene, "ego_motion.npz"))
+    v0, pose = em["v0"], np.asarray(em["pose"], np.float64)  # pose: world x, y, yaw per frame
     cams = CAMS[: a.cams]
     frames = man["frames"][a.start:]
     if a.count:
@@ -80,7 +86,9 @@ def main():
 
     topics = [("/tf_static", "tf2_msgs/msg/TFMessage"),
               ("/vehicle/status/velocity_status", "autoware_vehicle_msgs/msg/VelocityReport"),
-              ("/sensing/lidar/concatenated/pointcloud", "sensor_msgs/msg/PointCloud2")]
+              ("/localization/kinematic_state", "nav_msgs/msg/Odometry")]
+    if not a.no_lidar:
+        topics.append(("/sensing/lidar/concatenated/pointcloud", "sensor_msgs/msg/PointCloud2"))
     for i in range(a.cams):
         topics += [(f"/sensing/camera/camera{i}/image_rect_color", "sensor_msgs/msg/Image"),
                    (f"/sensing/camera/camera{i}/camera_info", "sensor_msgs/msg/CameraInfo")]
@@ -108,7 +116,7 @@ def main():
         ts = t0 + (n + 1) * dt
         st = stamp(ts)
         lb_path = os.path.join(a.scene, fr.get("lidar_bev") or f"lidar_bev/{fr['frame']:04d}.npz")
-        if os.path.isfile(lb_path):
+        if not a.no_lidar and os.path.isfile(lb_path):
             pts = cloud_from_raster(np.load(lb_path)["lb"])
             cloud = create_cloud_xyz32(Header(stamp=st, frame_id="base_link"), pts)
             # received 50 ms before the camera burst: a 5 MB cloud written at ts delays some images
@@ -118,7 +126,21 @@ def main():
         vr.header.stamp = st
         vr.header.frame_id = "base_link"
         vr.longitudinal_velocity = float(v0[fr["frame"]])
+        # causal yaw rate: backward difference to the previous bag frame (0 on the first one)
+        fi = fr["frame"]
+        prev = frames[n - 1]["frame"] if n else None
+        dyaw = 0.0 if prev is None else np.arctan2(np.sin(pose[fi, 2] - pose[prev, 2]), np.cos(pose[fi, 2] - pose[prev, 2]))
+        vr.heading_rate = float(dyaw * a.rate)
         w.write("/vehicle/status/velocity_status", serialize_message(vr), ts)
+        od = Odometry()
+        od.header.stamp = st
+        od.header.frame_id = "map"
+        od.child_frame_id = "base_link"
+        od.pose.pose.position.x, od.pose.pose.position.y = float(pose[fi, 0]), float(pose[fi, 1])
+        od.pose.pose.orientation.z, od.pose.pose.orientation.w = float(np.sin(pose[fi, 2] / 2)), float(np.cos(pose[fi, 2] / 2))
+        od.twist.twist.linear.x = vr.longitudinal_velocity
+        od.twist.twist.angular.z = vr.heading_rate
+        w.write("/localization/kinematic_state", serialize_message(od), ts)
         for order, (i, c) in enumerate(reversed(list(enumerate(cams)))):
             rgb = cv2.cvtColor(cv2.imread(os.path.join(a.scene, fr["imgs"][c])), cv2.COLOR_BGR2RGB)
             info = CameraInfo()

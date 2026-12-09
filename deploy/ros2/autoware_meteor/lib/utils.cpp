@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
+#include <utility>
 
 namespace autoware::meteor
 {
 
 std::array<float, 9> scale_intrinsics(
-  const std::array<double, 9> & k, const std::array<double, 12> & p, int src_w, int src_h)
+  const std::array<double, 9> & k, const std::array<double, 12> & p, int src_w, int src_h,
+  int dst_w, int dst_h)
 {
   std::array<float, 9> out{};
   const bool use_p = p[0] != 0.0;
@@ -16,8 +19,8 @@ std::array<float, 9> scale_intrinsics(
       out[r * 3 + c] = static_cast<float>(use_p ? p[r * 4 + c] : k[r * 3 + c]);
     }
   }
-  const float sx = static_cast<float>(kImgW) / static_cast<float>(src_w);
-  const float sy = static_cast<float>(kImgH) / static_cast<float>(src_h);
+  const float sx = static_cast<float>(dst_w) / static_cast<float>(src_w);
+  const float sy = static_cast<float>(dst_h) / static_cast<float>(src_h);
   for (int c = 0; c < 3; ++c) {
     out[c] *= sx;
     out[3 + c] *= sy;
@@ -85,7 +88,7 @@ bool ground_point(
 
 std::vector<Obstacle> lift_unknown_2d(
   const std::vector<std::vector<Box2D>> & boxes, const float * K, const float * Tc,
-  const float * depth_mean, int dm_h, int dm_w, float thresh)
+  const float * depth_mean, int dm_h, int dm_w, int img_w, int img_h, float thresh)
 {
   std::vector<Obstacle> cand;
   for (size_t i = 0; i < boxes.size(); ++i) {
@@ -102,8 +105,8 @@ std::vector<Obstacle> lift_unknown_2d(
         pe[1] = gy;
         d = std::hypot(gx, gy);
       } else {
-        const int u = std::clamp(static_cast<int>(b.cx / kImgW * dm_w), 0, dm_w - 1);
-        const int v = std::clamp(static_cast<int>((b.cy + 0.35 * b.h) / kImgH * dm_h), 0, dm_h - 1);
+        const int u = std::clamp(static_cast<int>(b.cx / img_w * dm_w), 0, dm_w - 1);
+        const int v = std::clamp(static_cast<int>((b.cy + 0.35 * b.h) / img_h * dm_h), 0, dm_h - 1);
         std::vector<double> win;
         for (int vv = std::max(0, v - 2); vv < std::min(dm_h, v + 3); ++vv) {
           for (int uu = std::max(0, u - 2); uu < std::min(dm_w, u + 3); ++uu) {
@@ -203,6 +206,136 @@ std::vector<Voxel> decode_occupancy(const float * occ, int C, int Z, int H, int 
        static_cast<uint8_t>(label)});
   }
   return out;
+}
+
+std::vector<Box3D> decode_boxes_meteor2(
+  const float * hm, const float * reg, int C, int H, int W, float thresh, int topk)
+{
+  const size_t plane = static_cast<size_t>(H) * W;
+  // sigmoid is monotonic: the 5x5 max test runs on the logits
+  std::vector<std::pair<float, size_t>> cand;  // (score, c * plane + cell)
+  const float lthresh = std::log(thresh / (1.f - thresh));
+  for (int c = 0; c < C; ++c) {
+    const float * p = hm + c * plane;
+    for (int r = 0; r < H; ++r) {
+      for (int q = 0; q < W; ++q) {
+        const float v = p[static_cast<size_t>(r) * W + q];
+        if (!(v > lthresh)) continue;
+        bool peak = true;
+        for (int rr = std::max(0, r - 2); rr <= std::min(H - 1, r + 2) && peak; ++rr) {
+          for (int qq = std::max(0, q - 2); qq <= std::min(W - 1, q + 2); ++qq) {
+            if (p[static_cast<size_t>(rr) * W + qq] > v) {
+              peak = false;
+              break;
+            }
+          }
+        }
+        if (peak) cand.emplace_back(1.f / (1.f + std::exp(-v)), c * plane + r * W + q);
+      }
+    }
+  }
+  std::stable_sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) {
+    return a.first > b.first;
+  });
+  if (static_cast<int>(cand.size()) > topk) cand.resize(topk);
+  std::vector<Box3D> out;
+  for (const auto & [sc, j] : cand) {
+    const size_t cell = j % plane;
+    const int r = static_cast<int>(cell / W), q = static_cast<int>(cell % W);
+    auto R = [&](int ch) { return reg[ch * plane + cell]; };
+    out.push_back(
+      {static_cast<int>(j / plane), sc, 80.f - (r + R(0)) * kDetRes, 50.f - (q + R(1)) * kDetRes,
+       std::exp(R(2)), std::exp(R(3)), 0.5f * std::atan2(R(4), R(5))});
+  }
+  return out;
+}
+
+namespace
+{
+// pose / speed at time t, linear in t (yaw along the shorter arc); t after the last sample holds it
+EgoSample sample_at(const std::vector<EgoSample> & s, double t)
+{
+  if (t >= s.back().t) return s.back();
+  const auto it = std::upper_bound(
+    s.begin(), s.end(), t, [](double v, const EgoSample & e) { return v < e.t; });
+  const auto & a = *(it - 1);
+  const auto & b = *it;
+  const double r = (t - a.t) / std::max(b.t - a.t, 1e-9);
+  const double dyaw = std::atan2(std::sin(b.yaw - a.yaw), std::cos(b.yaw - a.yaw));
+  return {t, a.x + r * (b.x - a.x), a.y + r * (b.y - a.y), a.yaw + r * dyaw, a.v + r * (b.v - a.v)};
+}
+}  // namespace
+
+std::array<float, 32> ego_history(const std::vector<EgoSample> & s, double t)
+{
+  std::array<float, 32> h{};
+  if (s.empty()) return h;
+  std::optional<EgoSample> P[10];
+  for (int k = 0; k < 10; ++k) {
+    const double tk = t - 0.5 * k;
+    if (tk >= s.front().t - 1e-6) P[k] = sample_at(s, tk);
+  }
+  std::optional<std::pair<double, double>> vel[9];  // (speed, yaw rate) over [t-0.5(k+1), t-0.5k]
+  for (int k = 0; k < 9; ++k) {
+    if (!P[k] || !P[k + 1]) continue;
+    const double dyaw = std::atan2(std::sin(P[k]->yaw - P[k + 1]->yaw), std::cos(P[k]->yaw - P[k + 1]->yaw));
+    vel[k] = std::make_pair(std::hypot(P[k]->x - P[k + 1]->x, P[k]->y - P[k + 1]->y) / 0.5, dyaw / 0.5);
+  }
+  for (int k = 0; k < 8; ++k) {
+    if (!vel[k]) continue;
+    const double sp = vel[k]->first, yr = vel[k]->second;
+    const double ac = vel[k + 1] ? (sp - vel[k + 1]->first) / 0.5 : 0.0;
+    h[k * 4 + 0] = static_cast<float>(sp / 10.0);
+    h[k * 4 + 1] = static_cast<float>(std::clamp(ac, -8.0, 8.0) / 3.0);
+    h[k * 4 + 2] = static_cast<float>(std::clamp(yr, -2.0, 2.0) / 0.5);
+    h[k * 4 + 3] = static_cast<float>(std::clamp(yr / std::max(sp, 0.1), -0.5, 0.5) / 0.1);
+  }
+  return h;
+}
+
+float causal_acc(const std::vector<EgoSample> & s, double t, double window)
+{
+  if (s.empty() || t - window < s.front().t - 1e-6) return 0.f;
+  const double a = (sample_at(s, t).v - sample_at(s, t - window).v) / window;
+  return std::isfinite(a) ? static_cast<float>(std::clamp(a, -8.0, 8.0)) : 0.f;
+}
+
+void argmax_channels(const float * x, int C, size_t plane, uint8_t * out)
+{
+  for (size_t i = 0; i < plane; ++i) {
+    float best = x[i];
+    uint8_t k = 0;
+    for (int c = 1; c < C; ++c) {
+      if (x[c * plane + i] > best) {
+        best = x[c * plane + i];
+        k = static_cast<uint8_t>(c);
+      }
+    }
+    out[i] = k;
+  }
+}
+
+std::vector<float> depth_bins(int n, float d_min, float d_max)
+{
+  std::vector<float> b(n);
+  const double l0 = std::log(d_min), l1 = std::log(d_max);
+  for (int i = 0; i < n; ++i) b[i] = static_cast<float>(std::exp(l0 + (l1 - l0) * i / (n - 1)));
+  return b;
+}
+
+void expected_depth(const float * logit, int D, size_t plane, const float * bins, float * out)
+{
+  for (size_t i = 0; i < plane; ++i) {
+    float mx = logit[i];
+    for (int d = 1; d < D; ++d) mx = std::max(mx, logit[d * plane + i]);
+    float sum = 0.f, acc = 0.f;
+    for (int d = 0; d < D; ++d) {
+      const float e = std::exp(logit[d * plane + i] - mx);
+      sum += e;
+      acc += e * bins[d];
+    }
+    out[i] = acc / sum;
+  }
 }
 
 }  // namespace autoware::meteor

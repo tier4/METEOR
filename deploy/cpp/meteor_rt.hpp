@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -98,6 +99,13 @@ class MeteorRT {
   void setIntent(const float* oh3) { for (int i = 0; i < 3; ++i) intent_[i] = oh3[i]; }
   float intent_[3]{0.f, 0.f, 0.f};
   bool hasLidar() const { return shapes_.count("lidar_bev") != 0; }
+  // Any other f32 input (METEOR2: acc, ego_hist, route), fed on every later infer(); inputs never
+  // set stay zero. n must equal the tensor's element count.
+  void setInput(const std::string& nm, const float* v, size_t n) {
+    if (!shapes_.count(nm) || n * sizeof(float) != bytes_.at(nm))
+      throw std::invalid_argument("setInput: bad tensor " + nm);
+    extra_[nm].assign(v, v + n);
+  }
 
  private:
   static constexpr int HIST_OFFS[3] = {2, 6, 14};
@@ -120,6 +128,7 @@ class MeteorRT {
   std::vector<void*> inSlots_;         // pinned imgs slots (zero-copy)
   std::vector<std::string> outNames_;  // D2H'd outputs, OUTPUTS order
   std::set<std::string> skip_;
+  std::map<std::string, std::vector<float>> extra_;  // setInput()
   bool imgsU8_ = false;
   bool hasHist_ = false;
 

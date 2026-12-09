@@ -6,6 +6,7 @@
 #ifndef AUTOWARE__METEOR__METEOR_NODE_HPP_
 #define AUTOWARE__METEOR__METEOR_NODE_HPP_
 
+#include "autoware/meteor/utils.hpp"
 #include "meteor_rt.hpp"
 
 #include <image_transport/image_transport.hpp>
@@ -65,6 +66,7 @@ private:
   bool update_extrinsics(size_t cam, const std::string & frame);  // worker only
   bool fill_image_slot(const std::vector<sensor_msgs::msg::Image::ConstSharedPtr> & imgs);
   std::optional<float> latest_speed(const rclcpp::Time & stamp);
+  void push_ego_sample(const rclcpp::Time & stamp, float v, const double * pose, double yaw_rate);
   bool raster_cloud(const rclcpp::Time & stamp, std::vector<float> & out);
   void publish(
     const std_msgs::msg::Header & header, const OutMap & out,
@@ -101,6 +103,9 @@ private:
   // used only by the worker thread afterwards)
   std::unique_ptr<MeteorRT> rt_;
   size_t n_cams_{};
+  int img_w_{}, img_h_{};  // model input resolution (engine imgs shape)
+  bool meteor2_{};         // METEOR2 engine (has ego_path_6s): 5x5 peaks, half-angle yaw, logit heads
+  std::vector<float> depth_bins_;  // METEOR2 depth_logit bin centres [m]
   bool use_lidar_{};
   int prev_ego_mode_ = -1;
   std::mt19937_64 uuid_rng_{std::random_device{}()};  // PredictedObject ids (untracked)
@@ -122,6 +127,7 @@ private:
   std::vector<sensor_msgs::msg::CameraInfo::ConstSharedPtr> camera_infos_;
   std::vector<Calib> calib_;  // worker only
   std::optional<std::pair<rclcpp::Time, float>> speed_;
+  std::vector<EgoSample> ego_hist_;  // last ~5 s of ego motion (METEOR2 acc / ego_hist inputs)
   sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_cloud_;
   bool pending_ = false;
   bool stop_ = false;

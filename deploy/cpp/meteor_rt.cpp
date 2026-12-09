@@ -40,7 +40,9 @@ const char* OUTPUTS[] = {
     "hm2d_s0", "hm2d_s1", "hm2d_s2",
     "reg2d_s0", "reg2d_s1", "reg2d_s2",
     "ego", "occ", "traj", "stationary", "tl", "risk", "flow",
-    "lg_pts", "lg_meta", "lg_adj", "unk", "lane_logit", "depth_mean", "raw_bev"};
+    "lg_pts", "lg_meta", "lg_adj", "unk", "lane_logit", "depth_mean", "raw_bev",
+    // METEOR2 (models/meteor2/meteor2_gather.param.yaml)
+    "ego_path_6s", "hm2d", "reg2d", "seg2d_logit", "depth_logit", "occ_logit"};
 
 }  // namespace
 
@@ -292,6 +294,7 @@ OutMap MeteorRT::infer(const void* imgsHost, const float* K, const float* Tc,
     h2d("lidar_flag", &fl, sizeof(float));
   }
   if (shapes_.count("intent")) h2d("intent", intent_, 3 * sizeof(float));
+  for (auto& [nm, v] : extra_) h2d(nm, v.data(), bytes_.at(nm));
   launch();
   // store this frame's raw_bev in the device ring (D2D, no host copy)
   if (!ring_.empty()) {

@@ -26,4 +26,6 @@
         - /sensing/camera/camera6/camera_info
         - /sensing/camera/camera7/camera_info
       pointcloud_topic: /sensing/lidar/concatenated/pointcloud  # single cloud; used only if use_lidar
-      velocity_topic: /vehicle/status/velocity_status
+      # ego speed + ego-motion history (METEOR2 ego_hist / acc); type set by velocity_topic_type.
+      # VelocityReport alternative: /vehicle/status/velocity_status (history dead-reckoned from heading_rate)
+      velocity_topic: /localization/kinematic_state

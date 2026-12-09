@@ -10,6 +10,7 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Transform.h>
+#include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 #include <autoware_perception_msgs/msg/object_classification.hpp>
@@ -183,6 +184,14 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
     if (opt.skip_outputs.count(nm)) throw std::invalid_argument(std::string("cannot skip ") + nm);
   }
   n_cams_ = static_cast<size_t>(rt_->shapeOf("imgs")[1]);
+  img_h_ = static_cast<int>(rt_->shapeOf("imgs")[3]);
+  img_w_ = static_cast<int>(rt_->shapeOf("imgs")[4]);
+  meteor2_ = rt_->has("ego_path_6s");
+  if (rt_->has("depth_logit")) {
+    // shortcut: bin range fixed to meteor2_gather.param.yaml (64 log bins over [1.5, 90] m); read it
+    // from the param.yaml when another depth_logit model appears
+    depth_bins_ = depth_bins(static_cast<int>(rt_->shapeOf("depth_logit")[2]), 1.5f, 90.f);
+  }
 
   // --- topics YAML: arrays indexed by engine slot
   const auto image_topics = declare_parameter<std::vector<std::string>>("input.image_topics");
@@ -219,20 +228,20 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
   // --- ego speed
   const auto vel_topic = declare_parameter<std::string>("input.velocity_topic");
   const auto vel_type = declare_parameter<std::string>("velocity_topic_type");
-  auto store_speed = [this](const rclcpp::Time & t, float v) {
-    std::lock_guard<std::mutex> lk(mtx_);
-    speed_ = std::make_pair(t, v);
-  };
+  // every sample also feeds the ego-motion history (QoS depth 10: the history needs each sample)
   if (vel_type == "velocity_report") {
     velocity_report_sub_ = create_subscription<autoware_vehicle_msgs::msg::VelocityReport>(
-      vel_topic, rclcpp::QoS(1),
-      [store_speed](const autoware_vehicle_msgs::msg::VelocityReport::ConstSharedPtr m) {
-        store_speed(m->header.stamp, m->longitudinal_velocity);
+      vel_topic, rclcpp::QoS(10),
+      [this](const autoware_vehicle_msgs::msg::VelocityReport::ConstSharedPtr m) {
+        push_ego_sample(m->header.stamp, m->longitudinal_velocity, nullptr, m->heading_rate);
       });
   } else if (vel_type == "odometry") {
     odometry_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-      vel_topic, rclcpp::QoS(1), [store_speed](const nav_msgs::msg::Odometry::ConstSharedPtr m) {
-        store_speed(m->header.stamp, static_cast<float>(m->twist.twist.linear.x));
+      vel_topic, rclcpp::QoS(10), [this](const nav_msgs::msg::Odometry::ConstSharedPtr m) {
+        const auto & p = m->pose.pose;
+        const double pose[3] = {p.position.x, p.position.y, tf2::getYaw(p.orientation)};
+        push_ego_sample(
+          m->header.stamp, static_cast<float>(m->twist.twist.linear.x), pose, m->twist.twist.angular.z);
       });
   } else {
     throw std::invalid_argument("velocity_topic_type must be velocity_report or odometry");
@@ -282,9 +291,9 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
   stage_time_pub_ = create_publisher<Float32MultiArrayStamped>("~/debug/stage_time_ms", rclcpp::QoS(1));
 
   RCLCPP_INFO(
-    get_logger(), "engine %s: %zu cameras, anchor %zu, lidar %s, cuda graph %s",
-    opt.engine_path.c_str(), n_cams_, anchor_camera_id_, use_lidar_ ? "on" : "off",
-    opt.cuda_graph ? "on" : "off");
+    get_logger(), "engine %s (%s): %zu cameras %dx%d, anchor %zu, lidar %s, cuda graph %s",
+    opt.engine_path.c_str(), meteor2_ ? "METEOR2" : "METEOR", n_cams_, img_w_, img_h_,
+    anchor_camera_id_, use_lidar_ ? "on" : "off", opt.cuda_graph ? "on" : "off");
   worker_ = std::thread(&MeteorNode::worker_loop, this);
 }
 
@@ -342,22 +351,23 @@ bool MeteorNode::update_extrinsics(size_t cam, const std::string & frame)
 bool MeteorNode::fill_image_slot(const std::vector<sensor_msgs::msg::Image::ConstSharedPtr> & imgs)
 {
   auto * slot = static_cast<uint8_t *>(rt_->inputSlot(0));
-  const size_t plane = static_cast<size_t>(kImgH) * kImgW;
+  const int W = img_w_, H = img_h_;
+  const size_t plane = static_cast<size_t>(H) * W;
   std::atomic<bool> ok{true};
   cv::parallel_for_(cv::Range(0, static_cast<int>(imgs.size())), [&](const cv::Range & range) {
     for (int i = range.start; i < range.end; ++i) {
       try {
         auto src = cv_bridge::toCvShare(imgs[i], "rgb8")->image;
         cv::Mat rgb = src;
-        if (src.cols != kImgW || src.rows != kImgH) {
-          const bool shrink = src.cols > kImgW;
-          cv::resize(src, rgb, cv::Size(kImgW, kImgH), 0, 0,
-            shrink ? cv::INTER_AREA : cv::INTER_LINEAR);
+        if (src.cols != W || src.rows != H) {
+          // as the training data loader (bevlane/dataset.py): INTER_AREA down, INTER_CUBIC up
+          const bool shrink = src.cols > W;
+          cv::resize(src, rgb, cv::Size(W, H), 0, 0, shrink ? cv::INTER_AREA : cv::INTER_CUBIC);
         }
         uint8_t * base = slot + static_cast<size_t>(i) * 3 * plane;
         cv::Mat ch[3] = {
-          cv::Mat(kImgH, kImgW, CV_8UC1, base), cv::Mat(kImgH, kImgW, CV_8UC1, base + plane),
-          cv::Mat(kImgH, kImgW, CV_8UC1, base + 2 * plane)};
+          cv::Mat(H, W, CV_8UC1, base), cv::Mat(H, W, CV_8UC1, base + plane),
+          cv::Mat(H, W, CV_8UC1, base + 2 * plane)};
         cv::split(rgb, ch);  // HWC -> CHW straight into the pinned slot
       } catch (const std::exception & e) {
         RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "camera %d: %s", i, e.what());
@@ -375,6 +385,31 @@ std::optional<float> MeteorNode::latest_speed(const rclcpp::Time & stamp)
     return std::nullopt;
   }
   return speed_->second;
+}
+
+void MeteorNode::push_ego_sample(
+  const rclcpp::Time & stamp, float v, const double * pose, double yaw_rate)
+{
+  std::lock_guard<std::mutex> lk(mtx_);
+  speed_ = std::make_pair(stamp, v);
+  const double t = stamp.seconds();
+  auto & h = ego_hist_;
+  // time went back (bag restart) or a gap longer than one history row: start over
+  if (!h.empty() && (t <= h.back().t || t - h.back().t > 0.5)) h.clear();
+  if (pose) {
+    h.push_back({t, pose[0], pose[1], pose[2], v});
+  } else if (h.empty()) {
+    h.push_back({t, 0.0, 0.0, 0.0, v});
+  } else {
+    // no pose (VelocityReport): dead-reckon with the new yaw rate and the mean speed of the step
+    const auto & b = h.back();
+    const double dt = t - b.t;
+    const double yaw = b.yaw + yaw_rate * dt;
+    const double ds = 0.5 * (b.v + v) * dt;
+    const double ym = b.yaw + 0.5 * yaw_rate * dt;
+    h.push_back({t, b.x + ds * std::cos(ym), b.y + ds * std::sin(ym), yaw, v});
+  }
+  while (h.size() > 2 && h[1].t < t - 5.0) h.erase(h.begin());  // keep >= 4.5 s (ego_hist rows)
 }
 
 bool MeteorNode::raster_cloud(const rclcpp::Time & stamp, std::vector<float> & out)
@@ -452,7 +487,7 @@ void MeteorNode::worker_loop()
         continue;
       }
 
-      // calibration: K from CameraInfo (scaled to 768x432), T_cam_ego from TF; cached once
+      // calibration: K from CameraInfo (scaled to the model input), T_cam_ego from TF; cached once
       bool calib_ready = true;
       for (size_t i = 0; i < n_cams_; ++i) {
         auto & c = calib_[i];
@@ -461,7 +496,9 @@ void MeteorNode::worker_loop()
           std::array<double, 12> p;
           std::copy(infos[i]->k.begin(), infos[i]->k.end(), k.begin());
           std::copy(infos[i]->p.begin(), infos[i]->p.end(), p.begin());
-          c.K = scale_intrinsics(k, p, static_cast<int>(infos[i]->width), static_cast<int>(infos[i]->height));
+          c.K = scale_intrinsics(
+            k, p, static_cast<int>(infos[i]->width), static_cast<int>(infos[i]->height), img_w_,
+            img_h_);
           c.ready = update_extrinsics(i, infos[i]->header.frame_id);
         }
         calib_ready = calib_ready && c.ready;
@@ -482,6 +519,22 @@ void MeteorNode::worker_loop()
       }
       if (!fill_image_slot(imgs)) continue;
       const bool have_lidar = use_lidar_ && raster_cloud(stamp, lidar);
+      // METEOR2 ego-motion inputs; route stays zero (= no route: no route source wired yet)
+      if (rt_->has("ego_hist") || rt_->has("acc")) {
+        std::vector<EgoSample> hist;
+        {
+          std::lock_guard<std::mutex> lk(mtx_);
+          hist = ego_hist_;
+        }
+        if (rt_->has("ego_hist")) {
+          const auto eh = ego_history(hist, stamp.seconds());
+          rt_->setInput("ego_hist", eh.data(), eh.size());
+        }
+        if (rt_->has("acc")) {
+          const float a = causal_acc(hist, stamp.seconds());
+          rt_->setInput("acc", &a, 1);
+        }
+      }
 
       const auto t1 = std::chrono::steady_clock::now();
       const auto out = rt_->infer(rt_->inputSlot(0), K.data(), Tc.data(), *v0, nullptr, 0,
@@ -539,8 +592,11 @@ void MeteorNode::publish_objects(const std_msgs::msg::Header & header, const Out
   const auto & hs = out.at("hm").shape;  // [1, C, H, W]
   const int H = static_cast<int>(hs[2]), W = static_cast<int>(hs[3]);
   const size_t plane = static_cast<size_t>(H) * W;
-  auto boxes = decode_boxes(
-    f32(out, "hm"), f32(out, "reg"), static_cast<int>(hs[1]), H, W, score_threshold_3d_, topk_3d_);
+  auto boxes = meteor2_
+    ? decode_boxes_meteor2(
+        f32(out, "hm"), f32(out, "reg"), static_cast<int>(hs[1]), H, W, score_threshold_3d_, topk_3d_)
+    : decode_boxes(
+        f32(out, "hm"), f32(out, "reg"), static_cast<int>(hs[1]), H, W, score_threshold_3d_, topk_3d_);
   if (use_box_nms_) boxes = box_nms(boxes);
 
   const float * stat = out.count("stationary") ? f32(out, "stationary") : nullptr;
@@ -567,8 +623,10 @@ void MeteorNode::publish_objects(const std_msgs::msg::Header & header, const Out
     tf2::Quaternion q;
     q.setRPY(0.0, 0.0, b.yaw);
     pose.orientation = tf2::toMsg(q);
+    // METEOR2 yaw is the box axis (pi-periodic): front / back unknown
     o.kinematics.orientation_availability =
-      autoware_perception_msgs::msg::DetectedObjectKinematics::AVAILABLE;
+      meteor2_ ? autoware_perception_msgs::msg::DetectedObjectKinematics::SIGN_UNKNOWN
+               : autoware_perception_msgs::msg::DetectedObjectKinematics::AVAILABLE;
     o.shape.type = autoware_perception_msgs::msg::Shape::BOUNDING_BOX;
     o.shape.dimensions.x = b.l;
     o.shape.dimensions.y = b.w;
@@ -652,10 +710,28 @@ void MeteorNode::publish_camera_heads(
   };
 
   // 2D semantic segmentation: mono8 class ids (21 classes) at the head resolution
-  if (out.count("seg2d") && any_sub(seg_pubs_)) {
-    const uint8_t * seg = u8(out, "seg2d");
-    const auto & s = out.at("seg2d").shape;  // [1, N, h, w]
-    const size_t h = static_cast<size_t>(s[2]), w = static_cast<size_t>(s[3]);
+  // (v157: argmax "seg2d" [1, N, h, w] u8; METEOR2: "seg2d_logit" [1, N, 21, h, w], argmax here)
+  const bool seg_logit = !out.count("seg2d") && out.count("seg2d_logit");
+  if ((out.count("seg2d") || seg_logit) && any_sub(seg_pubs_)) {
+    const auto & s = out.at(seg_logit ? "seg2d_logit" : "seg2d").shape;
+    const int nd = static_cast<int>(s.size());
+    const size_t h = static_cast<size_t>(s[nd - 2]), w = static_cast<size_t>(s[nd - 1]);
+    std::vector<uint8_t> seg_buf;
+    const uint8_t * seg = nullptr;
+    if (seg_logit) {
+      const float * lg = f32(out, "seg2d_logit");
+      const int C = static_cast<int>(s[2]);
+      seg_buf.resize(n_cams_ * h * w);
+      cv::parallel_for_(cv::Range(0, static_cast<int>(n_cams_)), [&](const cv::Range & r) {
+        for (int i = r.start; i < r.end; ++i) {
+          if (seg_pubs_[i]->get_subscription_count() == 0) continue;
+          argmax_channels(lg + i * C * h * w, C, h * w, seg_buf.data() + i * h * w);
+        }
+      });
+      seg = seg_buf.data();
+    } else {
+      seg = u8(out, "seg2d");
+    }
     for (size_t i = 0; i < n_cams_; ++i) {
       if (seg_pubs_[i]->get_subscription_count() == 0) continue;
       Image img;
@@ -674,12 +750,27 @@ void MeteorNode::publish_camera_heads(
   const float * dm = nullptr;
   int dm_h = 0, dm_w = 0;
   const bool want_unk = unknown_objects_pub_->get_subscription_count() > 0;
-  if (out.count("depth_mean") && (want_unk || any_sub(depth_pubs_))) {
-    dm = as_f32(out, "depth_mean", dm_buf);
-    const auto & s = out.at("depth_mean").shape;  // [1, N, h, w]
-    dm_h = static_cast<int>(s[2]);
-    dm_w = static_cast<int>(s[3]);
+  // (v157: "depth_mean" [1, N, h, w]; METEOR2: expected depth of "depth_logit" [1, N, D, h, w])
+  const bool depth_logit = !out.count("depth_mean") && out.count("depth_logit");
+  if ((out.count("depth_mean") || depth_logit) && (want_unk || any_sub(depth_pubs_))) {
+    const auto & s = out.at(depth_logit ? "depth_logit" : "depth_mean").shape;
+    const int nd = static_cast<int>(s.size());
+    dm_h = static_cast<int>(s[nd - 2]);
+    dm_w = static_cast<int>(s[nd - 1]);
     const size_t n = static_cast<size_t>(dm_h) * dm_w;
+    if (depth_logit) {
+      const float * lg = f32(out, "depth_logit");
+      const int D = static_cast<int>(s[2]);
+      dm_buf.resize(n_cams_ * n);
+      cv::parallel_for_(cv::Range(0, static_cast<int>(n_cams_)), [&](const cv::Range & r) {
+        for (int i = r.start; i < r.end; ++i) {
+          expected_depth(lg + i * D * n, D, n, depth_bins_.data(), dm_buf.data() + i * n);
+        }
+      });
+      dm = dm_buf.data();
+    } else {
+      dm = as_f32(out, "depth_mean", dm_buf);
+    }
     for (size_t i = 0; i < n_cams_; ++i) {
       if (depth_pubs_[i]->get_subscription_count() == 0) continue;
       Image img;
@@ -696,10 +787,17 @@ void MeteorNode::publish_camera_heads(
 
   // 2D detection (+ unknown obstacles lifted from its class 0)
   const bool want_2d = any_sub(objects2d_pubs_);
-  if (!(want_2d || want_unk) || !out.count("hm2d_s0")) return;
+  // v157: hm2d_s0..2 at strides 4 / 8 / 16; METEOR2: one stride-4 "hm2d" (scales 1, 2 left empty)
+  const bool ms = out.count("hm2d_s0") != 0;
+  if (!(want_2d || want_unk) || !(ms || out.count("hm2d"))) return;
   std::array<Scale2D, 3> scales;
   for (int s = 0; s < 3; ++s) {
-    const std::string hn = "hm2d_s" + std::to_string(s), rn = "reg2d_s" + std::to_string(s);
+    if (!ms && s > 0) {
+      scales[s] = {scales[0].hm, scales[0].reg, scales[0].N, scales[0].C, 0, 0};
+      continue;
+    }
+    const std::string hn = ms ? "hm2d_s" + std::to_string(s) : "hm2d";
+    const std::string rn = ms ? "reg2d_s" + std::to_string(s) : "reg2d";
     const auto & hs = out.at(hn).shape;  // [1, N, C, h, w]
     scales[s] = {f32(out, hn), f32(out, rn), static_cast<int>(hs[1]), static_cast<int>(hs[2]),
                  static_cast<int>(hs[3]), static_cast<int>(hs[4])};
@@ -711,8 +809,8 @@ void MeteorNode::publish_camera_heads(
     DetectedObjectsWithFeature msg;
     msg.header = cam_header(i);
     // ROIs in the source image pixels (camera_info size), as the yolox node publishes them
-    const float sx = static_cast<float>(infos[i]->width) / kImgW;
-    const float sy = static_cast<float>(infos[i]->height) / kImgH;
+    const float sx = static_cast<float>(infos[i]->width) / img_w_;
+    const float sy = static_cast<float>(infos[i]->height) / img_h_;
     for (const auto & b : b2d[i]) {
       if (hidden_2d_classes_.count(b.cls) || b.cls < 0 || b.cls >= 10) continue;
       DetectedObjectWithFeature f;
@@ -738,7 +836,7 @@ void MeteorNode::publish_camera_heads(
   DetectedObjects unk;
   unk.header = header;
   for (const auto & ob :
-       lift_unknown_2d(b2d, K.data(), Tc.data(), dm, dm_h, dm_w, score_threshold_2d_)) {
+       lift_unknown_2d(b2d, K.data(), Tc.data(), dm, dm_h, dm_w, img_w_, img_h_, score_threshold_2d_)) {
     DetectedObject o;
     o.existence_probability = ob.sc;
     ObjectClassification cl;
@@ -764,10 +862,21 @@ void MeteorNode::publish_camera_heads(
 void MeteorNode::publish_maps(const std_msgs::msg::Header & header, const OutMap & out)
 {
   // BEV lane segmentation: OccupancyGrid cells hold the class id 0..8 (not a probability)
-  if (out.count("lane") && lane_pub_->get_subscription_count() > 0) {
-    const auto & s = out.at("lane").shape;  // [1, H, W]
-    const int H = static_cast<int>(s[1]), W = static_cast<int>(s[2]);
-    const uint8_t * lane = u8(out, "lane");
+  // (v157: argmax "lane" [1, H, W] u8; METEOR2: "lane_logit" [1, 9, H, W], argmax here)
+  const bool lane_logit = !out.count("lane") && out.count("lane_logit");
+  if ((out.count("lane") || lane_logit) && lane_pub_->get_subscription_count() > 0) {
+    const auto & s = out.at(lane_logit ? "lane_logit" : "lane").shape;
+    const int nd = static_cast<int>(s.size());
+    const int H = static_cast<int>(s[nd - 2]), W = static_cast<int>(s[nd - 1]);
+    std::vector<uint8_t> lane_buf;
+    const uint8_t * lane = nullptr;
+    if (lane_logit) {
+      lane_buf.resize(static_cast<size_t>(H) * W);
+      argmax_channels(f32(out, "lane_logit"), static_cast<int>(s[1]), lane_buf.size(), lane_buf.data());
+      lane = lane_buf.data();
+    } else {
+      lane = u8(out, "lane");
+    }
     auto g = make_grid(header, H, W, 160.f / H);
     for (int r = 0; r < H; ++r) {
       for (int c = 0; c < W; ++c) {
@@ -794,11 +903,13 @@ void MeteorNode::publish_maps(const std_msgs::msg::Header & header, const OutMap
   }
 
   // 3D semantic occupancy: occupied voxel centres (x, y, z, confidence, label 1..9)
-  if (out.count("occ") && occupancy_pub_->get_subscription_count() > 0) {
+  // (v157 "occ", METEOR2 "occ_logit": same logits layout and grid)
+  const std::string occ_name = out.count("occ") ? "occ" : "occ_logit";
+  if (out.count(occ_name) && occupancy_pub_->get_subscription_count() > 0) {
     std::vector<float> buf;
-    const auto & s = out.at("occ").shape;  // [1, C, Z, H, W]
+    const auto & s = out.at(occ_name).shape;  // [1, C, Z, H, W]
     const auto vox = decode_occupancy(
-      as_f32(out, "occ", buf), static_cast<int>(s[1]), static_cast<int>(s[2]),
+      as_f32(out, occ_name, buf), static_cast<int>(s[1]), static_cast<int>(s[2]),
       static_cast<int>(s[3]), static_cast<int>(s[4]));
     PointCloud2 pc;
     pc.header = header;
@@ -852,18 +963,22 @@ void MeteorNode::publish_ego(const std_msgs::msg::Header & header, const OutMap 
   const int mode = select_ego_mode(logits, kEgoModes, prev_ego_mode_, ego_mode_hysteresis_);
   prev_ego_mode_ = mode;
   if (trajectory_pub_->get_subscription_count() > 0) {
+    // METEOR2: the selected candidate extended to 6 s, "ego_path_6s" [1, 3, 12, 2] (points 0..5 = the 3 s path)
+    const bool six = out.count("ego_path_6s") != 0;
+    const int n_wp = six ? static_cast<int>(out.at("ego_path_6s").shape[2]) : kEgoWaypoints;
+    const float * path = six ? f32(out, "ego_path_6s") + mode * n_wp * 2 : ego + mode * 12;
     Trajectory traj;
     traj.header = header;
     double px = 0.0, py = 0.0;
-    for (int k = 0; k <= kEgoWaypoints; ++k) {
-      const double x = k == 0 ? 0.0 : ego[mode * 12 + 2 * (k - 1)];
-      const double y = k == 0 ? 0.0 : ego[mode * 12 + 2 * (k - 1) + 1];
+    for (int k = 0; k <= n_wp; ++k) {
+      const double x = k == 0 ? 0.0 : path[2 * (k - 1)];
+      const double y = k == 0 ? 0.0 : path[2 * (k - 1) + 1];
       TrajectoryPoint p;
       p.time_from_start = rclcpp::Duration::from_seconds(k * kEgoStep);
       p.pose.position.x = x;
       p.pose.position.y = y;
-      const double dx = k == 0 ? ego[mode * 12] : x - px;
-      const double dy = k == 0 ? ego[mode * 12 + 1] : y - py;
+      const double dx = k == 0 ? path[0] : x - px;
+      const double dy = k == 0 ? path[1] : y - py;
       tf2::Quaternion q;
       q.setRPY(0.0, 0.0, std::atan2(dy, dx));
       p.pose.orientation = tf2::toMsg(q);
