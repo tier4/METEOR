@@ -1,0 +1,39 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="model_path" default="$(env HOME)/autoware_data/ml_models/meteor" description="directory holding the TensorRT engine"/>
+  <arg name="param_path" default="$(find-pkg-share autoware_meteor)/config/meteor.param.yaml"/>
+  <arg name="topics_param_path" default="$(find-pkg-share autoware_meteor)/config/meteor_topics.param.yaml" description="input topic arrays (one entry per engine camera slot) + single point cloud topic"/>
+  <arg name="output/objects" default="/perception/object_recognition/detection/meteor/objects"/>
+  <arg name="output/ego_trajectory" default="~/output/ego_trajectory"/>
+  <arg name="output/control_cmd" default="~/output/control_cmd"/>
+  <arg name="output/twist_cmd" default="~/output/twist_cmd"/>
+  <arg name="log_level" default="info"/>
+  <arg name="use_container" default="false" description="load into an existing component container"/>
+  <arg name="container_name" default="meteor_container"/>
+
+  <!-- Input topics come from topics_param_path (parameters), not remaps, so the camera count
+       follows the YAML / engine without editing this file. -->
+  <group if="$(var use_container)">
+    <load_composable_node target="$(var container_name)">
+      <composable_node pkg="autoware_meteor" plugin="autoware::meteor::MeteorNode" name="meteor">
+        <param from="$(var param_path)" allow_substs="true"/>
+        <param from="$(var topics_param_path)"/>
+        <remap from="~/output/objects" to="$(var output/objects)"/>
+        <remap from="~/output/ego_trajectory" to="$(var output/ego_trajectory)"/>
+        <remap from="~/output/control_cmd" to="$(var output/control_cmd)"/>
+        <remap from="~/output/twist_cmd" to="$(var output/twist_cmd)"/>
+        <extra_arg name="use_intra_process_comms" value="false"/>
+      </composable_node>
+    </load_composable_node>
+  </group>
+  <group unless="$(var use_container)">
+    <node pkg="autoware_meteor" exec="autoware_meteor_node" name="meteor" output="screen" args="--ros-args --log-level $(var log_level)">
+      <param from="$(var param_path)" allow_substs="true"/>
+      <param from="$(var topics_param_path)"/>
+      <remap from="~/output/objects" to="$(var output/objects)"/>
+      <remap from="~/output/ego_trajectory" to="$(var output/ego_trajectory)"/>
+      <remap from="~/output/control_cmd" to="$(var output/control_cmd)"/>
+      <remap from="~/output/twist_cmd" to="$(var output/twist_cmd)"/>
+    </node>
+  </group>
+</launch>

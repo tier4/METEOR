@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -44,8 +45,24 @@ size_t trtDtypeSize(nvinfer1::DataType t);
 void make_warp_theta(const float* posePrev, const float* poseCur, float th[6],
                      int bev_h = 800, int bev_w = 500);
 
+// Added for the ROS 2 node (deploy/ros2/autoware_meteor). The legacy constructor
+// reads METEOR_PLUGIN_SO / METEOR_CUDAGRAPH from the environment; a composable
+// node cannot use that, because env vars are shared by every node of the
+// container process and cannot be set as ROS parameters. This struct carries
+// the same settings explicitly; the legacy constructor now builds one from the
+// environment, so meteor_realtime / meteor_infer behave as before.
+struct MeteorRTOptions {
+  std::string engine_path;
+  std::vector<std::string> plugin_paths;  // dlopen'd before deserialization
+  bool cuda_graph = false;                // needs --max-aux-streams 0 engine
+  std::set<std::string> skip_outputs;
+  int n_out_slots = 1, n_in_slots = 3;
+};
+
 class MeteorRT {
  public:
+  explicit MeteorRT(const MeteorRTOptions& opt);
+  // legacy: reads METEOR_PLUGIN_SO / METEOR_CUDAGRAPH from the environment
   MeteorRT(const std::string& enginePath,
            const std::set<std::string>& skipOutputs = {}, int nOutSlots = 1,
            int nInSlots = 3);
@@ -82,6 +99,13 @@ class MeteorRT {
   void setIntent(const float* oh3) { for (int i = 0; i < 3; ++i) intent_[i] = oh3[i]; }
   float intent_[3]{0.f, 0.f, 0.f};
   bool hasLidar() const { return shapes_.count("lidar_bev") != 0; }
+  // Any other f32 input (METEOR2: acc, ego_hist, route), fed on every later infer(); inputs never
+  // set stay zero. n must equal the tensor's element count.
+  void setInput(const std::string& nm, const float* v, size_t n) {
+    if (!shapes_.count(nm) || n * sizeof(float) != bytes_.at(nm))
+      throw std::invalid_argument("setInput: bad tensor " + nm);
+    extra_[nm].assign(v, v + n);
+  }
 
  private:
   static constexpr int HIST_OFFS[3] = {2, 6, 14};
@@ -93,7 +117,7 @@ class MeteorRT {
   nvinfer1::ICudaEngine* eng_ = nullptr;
   nvinfer1::IExecutionContext* ctx_ = nullptr;
   cudaStream_t stream_{};
-  void* pluginHandle_ = nullptr;
+  std::vector<void*> pluginHandles_;
 
   std::map<std::string, std::vector<int64_t>> shapes_;
   std::map<std::string, nvinfer1::DataType> dtype_;
@@ -104,6 +128,7 @@ class MeteorRT {
   std::vector<void*> inSlots_;         // pinned imgs slots (zero-copy)
   std::vector<std::string> outNames_;  // D2H'd outputs, OUTPUTS order
   std::set<std::string> skip_;
+  std::map<std::string, std::vector<float>> extra_;  // setInput()
   bool imgsU8_ = false;
   bool hasHist_ = false;
 

@@ -40,7 +40,9 @@ const char* OUTPUTS[] = {
     "hm2d_s0", "hm2d_s1", "hm2d_s2",
     "reg2d_s0", "reg2d_s1", "reg2d_s2",
     "ego", "occ", "traj", "stationary", "tl", "risk", "flow",
-    "lg_pts", "lg_meta", "lg_adj", "unk", "lane_logit", "depth_mean", "raw_bev"};
+    "lg_pts", "lg_meta", "lg_adj", "unk", "lane_logit", "depth_mean", "raw_bev",
+    // METEOR2 (models/meteor2/meteor2_gather.param.yaml)
+    "ego_path_6s", "hm2d", "reg2d", "seg2d_logit", "depth_logit", "occ_logit"};
 
 }  // namespace
 
@@ -80,23 +82,41 @@ void make_warp_theta(const float* posePrev, const float* poseCur, float th[6],
 
 constexpr int MeteorRT::HIST_OFFS[3];
 
+static MeteorRTOptions optionsFromEnv(const std::string& enginePath,
+                                      const std::set<std::string>& skip,
+                                      int nOutSlots, int nInSlots) {
+  MeteorRTOptions o;
+  o.engine_path = enginePath;
+  if (const char* so = std::getenv("METEOR_PLUGIN_SO")) o.plugin_paths.push_back(so);
+  o.cuda_graph = std::getenv("METEOR_CUDAGRAPH") &&
+                 std::string(std::getenv("METEOR_CUDAGRAPH")) == "1";
+  o.skip_outputs = skip;
+  o.n_out_slots = nOutSlots;
+  o.n_in_slots = nInSlots;
+  return o;
+}
+
 MeteorRT::MeteorRT(const std::string& enginePath,
                    const std::set<std::string>& skipOutputs, int nOutSlots,
                    int nInSlots)
-    : skip_(skipOutputs) {
+    : MeteorRT(optionsFromEnv(enginePath, skipOutputs, nOutSlots, nInSlots)) {}
+
+MeteorRT::MeteorRT(const MeteorRTOptions& opt) : skip_(opt.skip_outputs) {
+  const std::string& enginePath = opt.engine_path;
+  const int nOutSlots = opt.n_out_slots, nInSlots = opt.n_in_slots;
   // lift plugin: must be registered before deserialization (runtime.py does
   // ctypes.CDLL(RTLD_GLOBAL) + init_libnvinfer_plugins)
-  if (const char* so = std::getenv("METEOR_PLUGIN_SO")) {
-    pluginHandle_ = dlopen(so, RTLD_NOW | RTLD_GLOBAL);
-    if (!pluginHandle_)
+  for (const auto& so : opt.plugin_paths) {
+    void* hnd = dlopen(so.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (!hnd)
       throw std::runtime_error(std::string("dlopen plugin: ") + dlerror());
-#ifdef METEOR_HAVE_PLUGIN_H
-    initLibNvInferPlugins(&gLogger, "");
-#endif
+    pluginHandles_.push_back(hnd);
     std::cerr << "[rt] plugin loaded: " << so << "\n";
   }
-  graphWanted_ = std::getenv("METEOR_CUDAGRAPH") &&
-                 std::string(std::getenv("METEOR_CUDAGRAPH")) == "1";
+#ifdef METEOR_HAVE_PLUGIN_H
+  if (!opt.plugin_paths.empty()) initLibNvInferPlugins(&gLogger, "");
+#endif
+  graphWanted_ = opt.cuda_graph;
   auto blob = readFile(enginePath);
   rt_ = nvinfer1::createInferRuntime(gLogger);
   rt_->setEngineHostCodeAllowed(true);  // version-compatible engines
@@ -177,7 +197,7 @@ MeteorRT::~MeteorRT() {
   delete ctx_;
   delete eng_;
   delete rt_;
-  if (pluginHandle_) dlclose(pluginHandle_);
+  for (auto* hnd : pluginHandles_) dlclose(hnd);
 }
 
 void MeteorRT::launch() {
@@ -274,6 +294,7 @@ OutMap MeteorRT::infer(const void* imgsHost, const float* K, const float* Tc,
     h2d("lidar_flag", &fl, sizeof(float));
   }
   if (shapes_.count("intent")) h2d("intent", intent_, 3 * sizeof(float));
+  for (auto& [nm, v] : extra_) h2d(nm, v.data(), bytes_.at(nm));
   launch();
   // store this frame's raw_bev in the device ring (D2D, no host copy)
   if (!ring_.empty()) {

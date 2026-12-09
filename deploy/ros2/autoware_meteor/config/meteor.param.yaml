@@ -1,0 +1,30 @@
+/**:
+  ros__parameters:
+    # METEOR2 Gather form (models/meteor2, Hugging Face AutowareFoundation/meteor2). The v157 engines
+    # (meteor_v157c3Z[_lidar]_fp16.engine) still work: then set use_lidar and skip_outputs as noted below.
+    # build: deploy/cpp/build/meteor_infer --mixed --onnx meteor2_gather.onnx --t4d /nonexistent
+    # (fp16 convs, other layers fp32; a plain fp16 engine gives NaN ego / tl outputs)
+    engine_path: $(var model_path)/meteor2_gather_mixed.engine
+    use_cuda_graph: false  # true needs an engine built with --max-aux-streams 0
+    gpu_id: 0
+    image_transport: raw  # or compressed
+    anchor_camera_id: 0  # slot that triggers inference; pick the camera that arrives last
+    max_camera_time_diff: 0.05  # [s] reject the set if max(stamp) - min(stamp) exceeds this
+    velocity_topic_type: odometry  # odometry (pose-based ego history, as in training) | velocity_report
+    max_velocity_age: 0.5  # [s]
+    use_lidar: false  # needs an engine exported --with-lidar (v157 LiDAR); METEOR2 has no LiDAR input
+    max_lidar_time_diff: 0.1  # [s]
+    base_frame: base_link
+    score_threshold_3d: 0.3  # METEOR2 peaks: 5x5 max (param.yaml host_defaults); v157: 3x3
+    topk_3d: 64
+    box_nms: true  # runtime.py _box_nms (shrink 0.8, margin 0.2 m): removes duplicate peaks of one object
+    box_height: [1.6, 1.7]  # [m] vehicle, VRU; the network predicts no height
+    ego_mode_hysteresis: 0.35
+    score_threshold_2d: 0.3  # 2D detection and the unknown-obstacle lift (METEOR_TH2D)
+    topk_2d_per_camera: 48
+    hidden_2d_classes: [7]  # 2D class ids not published (7 road_paint, as METEOR_2D_HIDE)
+    # engine outputs left on the GPU (no copy, their topics stay silent). METEOR2 needs lane_logit
+    # (lane_map), depth_logit (camera depth + unknown_objects, 95.6 MB/frame), seg2d_logit, hm2d / reg2d
+    # and occ_logit (occupancy, 25.6 MB/frame): skip the ones nobody subscribes to.
+    # v157: [lane_logit, depth] (lane / depth_mean are the argmax / expected depth outputs).
+    skip_outputs: [depth]

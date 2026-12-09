@@ -54,15 +54,22 @@ static std::vector<char> readFile(const std::string& p) {
 }
 
 // ---------------------------------------------------------------- engine
+static bool gFp32 = false;  // --fp32: no FP16 flag (TF32 still allowed)
+// --mixed: FP16 convolutions, every other compute layer pinned to FP32. METEOR2 computes its lift
+// geometry (projection, pixel coordinates up to 1152, Round, GridSample, normalising sums) inside the
+// graph; plain FP16 breaks it (NaN ego / tl, wrong BEV), FP32 is ~1.7x slower.
+static bool gMixed = false;
+
 static std::string buildEngine(const std::string& onnx, bool compat) {
-  std::string eng = onnx.substr(0, onnx.rfind('.')) +
-                    (compat ? "_fp16_compat.engine" : "_fp16.engine");
+  const std::string prec = gFp32 ? "_fp32" : gMixed ? "_mixed" : "_fp16";
+  std::string eng = onnx.substr(0, onnx.rfind('.')) + prec +
+                    (compat ? "_compat.engine" : ".engine");
   std::ifstream probe(eng);
   if (probe.good()) {
     std::cout << "[engine] reusing cached " << eng << "\n";
     return eng;
   }
-  std::cout << "[engine] building " << eng << " (fp16, one-time)\n";
+  std::cout << "[engine] building " << eng << " (" << prec.substr(1) << ", one-time)\n";
   auto* builder = nvinfer1::createInferBuilder(gLogger);
   auto* net = builder->createNetworkV2(
       1u << int(nvinfer1::NetworkDefinitionCreationFlag::kEXPLICIT_BATCH));
@@ -75,7 +82,32 @@ static std::string buildEngine(const std::string& onnx, bool compat) {
   }
   auto* cfg = builder->createBuilderConfig();
   cfg->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE, 8ull << 30);
-  cfg->setFlag(nvinfer1::BuilderFlag::kFP16);
+  if (!gFp32) cfg->setFlag(nvinfer1::BuilderFlag::kFP16);
+  if (gMixed) {
+    using LT = nvinfer1::LayerType;
+    int pinned = 0;
+    for (int i = 0; i < net->getNbLayers(); ++i) {
+      auto* l = net->getLayer(i);
+      switch (l->getType()) {
+        case LT::kCONVOLUTION: case LT::kACTIVATION: case LT::kPOOLING: case LT::kSHUFFLE:
+        case LT::kCONSTANT: case LT::kCONCATENATION: case LT::kSLICE: case LT::kIDENTITY:
+        case LT::kRESIZE: case LT::kSHAPE: case LT::kCAST:
+          continue;
+        default: break;
+      }
+      bool numeric = true;  // leave int / bool layers alone
+      for (int o = 0; o < l->getNbOutputs(); ++o) {
+        auto t = l->getOutput(o)->getType();
+        numeric = numeric && (t == nvinfer1::DataType::kFLOAT || t == nvinfer1::DataType::kHALF);
+      }
+      if (!numeric) continue;
+      l->setPrecision(nvinfer1::DataType::kFLOAT);
+      for (int o = 0; o < l->getNbOutputs(); ++o) l->setOutputType(o, nvinfer1::DataType::kFLOAT);
+      ++pinned;
+    }
+    cfg->setFlag(nvinfer1::BuilderFlag::kOBEY_PRECISION_CONSTRAINTS);
+    std::cout << "[engine] mixed: " << pinned << " of " << net->getNbLayers() << " layers pinned to fp32\n";
+  }
   if (compat) {  // portable across TRT versions and Ampere+ GPUs (Orin)
     cfg->setFlag(nvinfer1::BuilderFlag::kVERSION_COMPATIBLE);
     cfg->setHardwareCompatibilityLevel(
@@ -262,6 +294,8 @@ int main(int argc, char** argv) {
     else if (a == "--video") video = nxt();
     else if (a == "--limit") limit = std::stoi(nxt());
     else if (a == "--compat") compat = true;
+    else if (a == "--fp32") gFp32 = true;
+    else if (a == "--mixed") gMixed = true;
   }
   if (engine.empty() && onnx.empty()) { std::cerr << "need --onnx/--engine\n"; return 1; }
   if (t4d.empty()) { std::cerr << "need --t4d\n"; return 1; }
