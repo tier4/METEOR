@@ -49,6 +49,9 @@ using tier4_perception_msgs::msg::TrafficLightElement;
 using tier4_perception_msgs::msg::DetectedObjectWithFeature;
 using autoware_planning_msgs::msg::Trajectory;
 using autoware_planning_msgs::msg::TrajectoryPoint;
+using autoware_internal_planning_msgs::msg::CandidateTrajectories;
+using autoware_internal_planning_msgs::msg::CandidateTrajectory;
+using autoware_internal_planning_msgs::msg::GeneratorInfo;
 
 constexpr int kEgoModes = 3;
 constexpr int kEgoWaypoints = 6;
@@ -236,10 +239,16 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
         push_ego_sample(m->header.stamp, m->longitudinal_velocity, nullptr, m->heading_rate);
       });
   } else if (vel_type == "odometry") {
+    odometry_pose_ = true;
     odometry_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       vel_topic, rclcpp::QoS(10), [this](const nav_msgs::msg::Odometry::ConstSharedPtr m) {
         const auto & p = m->pose.pose;
         const double pose[3] = {p.position.x, p.position.y, tf2::getYaw(p.orientation)};
+        {
+          std::lock_guard<std::mutex> lk(mtx_);
+          odom_z_ = p.position.z;
+          odom_frame_ = m->header.frame_id;
+        }
         push_ego_sample(
           m->header.stamp, static_cast<float>(m->twist.twist.linear.x), pose, m->twist.twist.angular.z);
       });
@@ -266,6 +275,22 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
   // --- outputs
   objects_pub_ = create_publisher<DetectedObjects>("~/output/objects", rclcpp::QoS(1));
   trajectory_pub_ = create_publisher<Trajectory>("~/output/ego_trajectory", rclcpp::QoS(1));
+  // all ego plan modes in a global frame: ego pose from the Odometry history or from TF
+  const auto pose_source = declare_parameter<std::string>("trajectory_pose_source");
+  trajectory_global_frame_ = declare_parameter<std::string>("trajectory_global_frame");
+  if (pose_source != "odometry" && pose_source != "tf") {
+    throw std::invalid_argument("trajectory_pose_source must be odometry or tf");
+  }
+  trajectory_pose_from_tf_ = pose_source == "tf";
+  if (trajectory_pose_from_tf_ || odometry_pose_) {
+    candidates_pub_ =
+      create_publisher<CandidateTrajectories>("~/output/trajectories", rclcpp::QoS(1));
+    // one random id per node instance for every candidate, as autoware_ml_planner
+    for (auto & byte : generator_uuid_.uuid) byte = static_cast<uint8_t>(uuid_rng_());
+  } else {
+    RCLCPP_WARN(get_logger(),
+      "trajectory_pose_source odometry needs velocity_topic_type odometry: ~/output/trajectories is not published");
+  }
   predicted_objects_pub_ =
     create_publisher<PredictedObjects>("~/output/predicted_objects", rclcpp::QoS(1));
   unknown_objects_pub_ = create_publisher<DetectedObjects>("~/output/unknown_objects", rclcpp::QoS(1));
@@ -962,11 +987,12 @@ void MeteorNode::publish_ego(const std_msgs::msg::Header & header, const OutMap 
   const float * logits = ego + kEgoModes * kEgoWaypoints * 2;
   const int mode = select_ego_mode(logits, kEgoModes, prev_ego_mode_, ego_mode_hysteresis_);
   prev_ego_mode_ = mode;
-  if (trajectory_pub_->get_subscription_count() > 0) {
-    // METEOR2: the selected candidate extended to 6 s, "ego_path_6s" [1, 3, 12, 2] (points 0..5 = the 3 s path)
-    const bool six = out.count("ego_path_6s") != 0;
-    const int n_wp = six ? static_cast<int>(out.at("ego_path_6s").shape[2]) : kEgoWaypoints;
-    const float * path = six ? f32(out, "ego_path_6s") + mode * n_wp * 2 : ego + mode * 12;
+  // METEOR2: each candidate extended to 6 s, "ego_path_6s" [1, 3, 12, 2] (points 0..5 = the 3 s path)
+  const bool six = out.count("ego_path_6s") != 0;
+  const int n_wp = six ? static_cast<int>(out.at("ego_path_6s").shape[2]) : kEgoWaypoints;
+  // plan of mode m in base_link: the origin + n_wp waypoints, heading along the motion
+  auto make_path = [&](int m) {
+    const float * path = six ? f32(out, "ego_path_6s") + m * n_wp * 2 : ego + m * 12;
     Trajectory traj;
     traj.header = header;
     double px = 0.0, py = 0.0;
@@ -987,7 +1013,73 @@ void MeteorNode::publish_ego(const std_msgs::msg::Header & header, const OutMap 
       px = x;
       py = y;
     }
-    trajectory_pub_->publish(traj);
+    return traj;
+  };
+  if (trajectory_pub_->get_subscription_count() > 0) trajectory_pub_->publish(make_path(mode));
+  if (candidates_pub_ && candidates_pub_->get_subscription_count() > 0) {
+    // global <- base_link at the camera stamp
+    std::optional<tf2::Transform> T;
+    std::string frame;
+    if (trajectory_pose_from_tf_) {
+      try {
+        const auto ts = tf_buffer_.lookupTransform(
+          trajectory_global_frame_, base_frame_, header.stamp, rclcpp::Duration::from_seconds(0.05));
+        tf2::Transform t;
+        tf2::fromMsg(ts.transform, t);
+        T = t;
+        frame = trajectory_global_frame_;
+      } catch (const tf2::TransformException & ex) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "no trajectories: %s", ex.what());
+      }
+    } else {
+      // Odometry history (poses arrived after inference are used); 2D pose + latest Odometry z
+      std::lock_guard<std::mutex> lk(mtx_);
+      const double t = rclcpp::Time(header.stamp).seconds();
+      if (!ego_hist_.empty() && t >= ego_hist_.front().t &&
+          t - ego_hist_.back().t <= max_velocity_age_) {
+        // shortcut: a stamp after the last Odometry holds that pose (offset = speed x lag); extrapolate if live odometry lags
+        const auto e = ego_pose_at(ego_hist_, t);
+        tf2::Quaternion q;
+        q.setRPY(0.0, 0.0, e.yaw);
+        T = tf2::Transform(q, tf2::Vector3(e.x, e.y, odom_z_));
+        frame = odom_frame_;
+      } else {
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 5000, "no odometry pose at the camera stamp: no trajectories");
+      }
+    }
+    if (T) {
+      CandidateTrajectories msg;
+      for (int m = 0; m < kEgoModes; ++m) {
+        auto traj = make_path(m);
+        for (auto & p : traj.points) {
+          tf2::Transform pt;
+          tf2::fromMsg(p.pose, pt);
+          tf2::toMsg(*T * pt, p.pose);
+        }
+        // forward difference of the speed profile, last point zero (as autoware_ml_planner)
+        for (size_t i = 0; i + 1 < traj.points.size(); ++i) {
+          traj.points[i].acceleration_mps2 = static_cast<float>(
+            (traj.points[i + 1].longitudinal_velocity_mps -
+             traj.points[i].longitudinal_velocity_mps) / kEgoStep);
+        }
+        CandidateTrajectory ct;
+        ct.header.stamp = header.stamp;
+        ct.header.frame_id = frame;
+        ct.generator_id = generator_uuid_;
+        ct.points = std::move(traj.points);
+        ct.turn_indicators_command.stamp = header.stamp;  // no turn indicator head
+        ct.turn_indicators_command.command =
+          autoware_vehicle_msgs::msg::TurnIndicatorsCommand::NO_COMMAND;
+        msg.candidate_trajectories.push_back(std::move(ct));
+        // one entry per candidate, all with the node's id (as autoware_ml_planner)
+        GeneratorInfo gi;
+        gi.generator_id = generator_uuid_;
+        gi.generator_name.data = "METEOR_mode_" + std::to_string(m);
+        msg.generator_info.push_back(gi);
+      }
+      candidates_pub_->publish(msg);
+    }
   }
   // steer [rad], accel [m/s^2], brake probability (ch 39..41) + selected mode and mode probs
   if (ego_command_pub_->get_subscription_count() > 0 && out.at("ego").shape.back() >= 42) {

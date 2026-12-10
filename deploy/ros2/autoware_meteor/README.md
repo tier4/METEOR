@@ -101,6 +101,9 @@ v157: pass a `param_path` with `engine_path` = the v157 engine, `use_lidar: true
 | `output/ego_trajectory` | `~/output/ego_trajectory` | remap |
 | `output/control_cmd` | `~/output/control_cmd` | remap |
 | `output/twist_cmd` | `~/output/twist_cmd` | remap |
+| `output/trajectories` | `~/output/trajectories` | remap |
+| `trajectory_pose_source` | `odometry` | overrides the parameter of the same name |
+| `trajectory_global_frame` | `map` | overrides the parameter of the same name |
 | `use_container` / `container_name` | `false` / `meteor_container` | load into an existing component container |
 | `log_level` | `info` | |
 
@@ -185,6 +188,7 @@ subscriber.
 | `~/output/ego_command` | `autoware_internal_debug_msgs/Float32MultiArrayStamped` | `[steer_rad, accel_mps2, brake_prob, mode, p_mode0, p_mode1, p_mode2]` (names in `layout.dim[0].label`) |
 | `~/output/control_cmd` | `autoware_control_msgs/Control` | same command for Autoware control: `lateral.steering_tire_angle` = steer (rad, left +), `longitudinal.acceleration` = accel (m/s², negative = braking), `longitudinal.velocity` = mean speed of the selected plan over its first 0.5 s; rotation rate / jerk undefined. Brake probability only on `ego_command` |
 | `~/output/twist_cmd` | `geometry_msgs/Twist` (unstamped) | `linear.x` = same velocity as `control_cmd`, `angular.z` = velocity × curvature of the arc from the origin (tangent to +x) through the plan's first waypoint, `2y/(x²+y²)` (rad/s, no wheelbase needed) |
+| `~/output/trajectories` | `autoware_internal_planning_msgs/CandidateTrajectories` | all 3 ego plan modes (model order; METEOR2 13 points over 6 s, v157 7 points over 3 s) as in `ego_trajectory`, moved into a global frame with the ego pose at the camera stamp: `trajectory_pose_source: odometry` (default) interpolates the Odometry pose (Odometry header frame, z = latest Odometry z); `tf` looks up `trajectory_global_frame` ← `base_frame`. `acceleration_mps2` = forward difference of the speed, last point 0. Follows `autoware_ml_planner`: one random `generator_id` per node instance on every candidate, one `generator_info` per candidate named `METEOR_mode_<i>`; `turn_indicators_command` = `NO_COMMAND`. The selected mode is in `ego_command`. With `odometry` the topic needs `velocity_topic_type: odometry` (with `velocity_report` the pose is dead-reckoned, not map: the topic is not created). A frame is skipped with a warning when there is no Odometry sample within `max_velocity_age` of the camera stamp, or when the TF lookup fails |
 | `~/output/traffic_light` | `tier4_perception_msgs/TrafficLightArray` | ego-relevant light: one CAR light, `traffic_light_id` 0 (no map id), one CIRCLE / SOLID_ON element, color GREEN / AMBER / RED, confidence = softmax prob; empty `signals` when the network says "no light" |
 | `~/output/lane_map` | `nav_msgs/OccupancyGrid` | BEV class id per 0.2 m cell (800×500, origin (−80, −50)): 0 background, 1 road, 2 sidewalk, 3 crosswalk, 4 laneline, 5 stopline, 6 road_edge, 7 marking, 8 parking |
 | `~/output/risk_map` | `nav_msgs/OccupancyGrid` | area risk 0..100 (sigmoid × 100), 0.4 m cells |
@@ -212,6 +216,8 @@ subscriber.
 | `max_camera_time_diff` | `0.05` s | camera set sync tolerance |
 | `velocity_topic_type` | `odometry` | or `velocity_report` |
 | `max_velocity_age` | `0.5` s | |
+| `trajectory_pose_source` | `odometry` | ego pose for `trajectories`: `odometry` (Odometry history; needs `velocity_topic_type: odometry`; frame = Odometry header frame) or `tf` (`lookupTransform(trajectory_global_frame, base_frame)` at the camera stamp, 50 ms timeout, full 3D) |
+| `trajectory_global_frame` | `map` | `trajectories` frame with `tf` |
 | `use_lidar` | `false` | v157 LiDAR engine only; ignored (warning) if the engine has no `lidar_bev` |
 | `max_lidar_time_diff` | `0.1` s | |
 | `base_frame` | `base_link` | |
@@ -305,7 +311,7 @@ ros2 bag play data/bags_meteor2/arterial_day --delay 2
 # then stop the recorder and the node with SIGTERM (SIGINT is ignored when backgrounded from a script)
 ```
 
-`data/bags_meteor2/meteor2_<root>_all` (METEOR2, 6 scenes, re-recorded 2026-12-04 with the cloud, 2.1–2.5 GiB each) and `data/bags/<root>_meteor_all`
+`data/bags_meteor2/meteor2_<root>_all` (METEOR2, 6 scenes, re-recorded 2026-12-10 with the cloud and `trajectories`, 2.0–2.5 GiB each) and `data/bags/<root>_meteor_all`
 (v157 + LiDAR) were made this way.
 
 ## Limitations
@@ -318,4 +324,7 @@ ros2 bag play data/bags_meteor2/arterial_day --delay 2
   Behaviour of the ego path during the first 4.5 s (partial history) is not characterised by the model card.
 - The test bags' `Odometry` is the scene pose at 5 Hz; a real localization runs at a higher rate (handled,
   the history interpolates) but was not tested.
+- `trajectories` with `trajectory_pose_source: tf` was only tested with a synthetic static `map` → `base_link` (no localization TF in the bags).
+- `trajectories`: if Odometry lags the cameras, the last pose is held (up to `max_velocity_age`), which offsets the
+  candidates by speed × lag. The test bags' Odometry shares the camera stamps, so this is untested.
 - Not tested: an engine with N ≠ 8 cameras, `compressed` transport, real (non-synthesized) LiDAR, INT8 / Orin.

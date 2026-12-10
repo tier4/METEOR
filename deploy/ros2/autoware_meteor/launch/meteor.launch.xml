@@ -7,6 +7,9 @@
   <arg name="output/ego_trajectory" default="~/output/ego_trajectory"/>
   <arg name="output/control_cmd" default="~/output/control_cmd"/>
   <arg name="output/twist_cmd" default="~/output/twist_cmd"/>
+  <arg name="output/trajectories" default="~/output/trajectories" description="CandidateTrajectories in a global frame"/>
+  <arg name="trajectory_pose_source" default="odometry" description="ego pose for ~/output/trajectories: odometry (needs velocity_topic_type odometry) | tf"/>
+  <arg name="trajectory_global_frame" default="map" description="trajectories frame when trajectory_pose_source is tf"/>
   <arg name="log_level" default="info"/>
   <arg name="use_container" default="false" description="load into an existing component container"/>
   <arg name="container_name" default="meteor_container"/>
@@ -18,10 +21,13 @@
       <composable_node pkg="autoware_meteor" plugin="autoware::meteor::MeteorNode" name="meteor">
         <param from="$(var param_path)" allow_substs="true"/>
         <param from="$(var topics_param_path)"/>
+        <param name="trajectory_pose_source" value="$(var trajectory_pose_source)"/>
+        <param name="trajectory_global_frame" value="$(var trajectory_global_frame)"/>
         <remap from="~/output/objects" to="$(var output/objects)"/>
         <remap from="~/output/ego_trajectory" to="$(var output/ego_trajectory)"/>
         <remap from="~/output/control_cmd" to="$(var output/control_cmd)"/>
         <remap from="~/output/twist_cmd" to="$(var output/twist_cmd)"/>
+        <remap from="~/output/trajectories" to="$(var output/trajectories)"/>
         <extra_arg name="use_intra_process_comms" value="false"/>
       </composable_node>
     </load_composable_node>
@@ -30,10 +36,13 @@
     <node pkg="autoware_meteor" exec="autoware_meteor_node" name="meteor" output="screen" args="--ros-args --log-level $(var log_level)">
       <param from="$(var param_path)" allow_substs="true"/>
       <param from="$(var topics_param_path)"/>
+      <param name="trajectory_pose_source" value="$(var trajectory_pose_source)"/>
+      <param name="trajectory_global_frame" value="$(var trajectory_global_frame)"/>
       <remap from="~/output/objects" to="$(var output/objects)"/>
       <remap from="~/output/ego_trajectory" to="$(var output/ego_trajectory)"/>
       <remap from="~/output/control_cmd" to="$(var output/control_cmd)"/>
       <remap from="~/output/twist_cmd" to="$(var output/twist_cmd)"/>
+      <remap from="~/output/trajectories" to="$(var output/trajectories)"/>
     </node>
   </group>
 </launch>
