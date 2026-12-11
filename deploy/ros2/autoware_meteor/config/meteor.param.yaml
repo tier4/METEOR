@@ -16,6 +16,7 @@
     # frame = Odometry header frame) | tf (lookup trajectory_global_frame <- base_frame at the camera stamp)
     trajectory_pose_source: odometry
     trajectory_global_frame: map  # used with tf only
+    num_output_trajectories: 1  # ~/output/trajectories: the N modes with the highest scores, best first (1..3)
     use_lidar: false  # needs an engine exported --with-lidar (v157 LiDAR); METEOR2 has no LiDAR input
     max_lidar_time_diff: 0.1  # [s]
     base_frame: base_link

@@ -10,6 +10,7 @@
   <arg name="output/trajectories" default="~/output/trajectories" description="CandidateTrajectories in a global frame"/>
   <arg name="trajectory_pose_source" default="odometry" description="ego pose for ~/output/trajectories: odometry (needs velocity_topic_type odometry) | tf"/>
   <arg name="trajectory_global_frame" default="map" description="trajectories frame when trajectory_pose_source is tf"/>
+  <arg name="num_output_trajectories" default="1" description="~/output/trajectories: number of ego modes, highest score first (1..3)"/>
   <arg name="log_level" default="info"/>
   <arg name="use_container" default="false" description="load into an existing component container"/>
   <arg name="container_name" default="meteor_container"/>
@@ -23,6 +24,7 @@
         <param from="$(var topics_param_path)"/>
         <param name="trajectory_pose_source" value="$(var trajectory_pose_source)"/>
         <param name="trajectory_global_frame" value="$(var trajectory_global_frame)"/>
+        <param name="num_output_trajectories" value="$(var num_output_trajectories)"/>
         <remap from="~/output/objects" to="$(var output/objects)"/>
         <remap from="~/output/ego_trajectory" to="$(var output/ego_trajectory)"/>
         <remap from="~/output/control_cmd" to="$(var output/control_cmd)"/>
@@ -38,6 +40,7 @@
       <param from="$(var topics_param_path)"/>
       <param name="trajectory_pose_source" value="$(var trajectory_pose_source)"/>
       <param name="trajectory_global_frame" value="$(var trajectory_global_frame)"/>
+      <param name="num_output_trajectories" value="$(var num_output_trajectories)"/>
       <remap from="~/output/objects" to="$(var output/objects)"/>
       <remap from="~/output/ego_trajectory" to="$(var output/ego_trajectory)"/>
       <remap from="~/output/control_cmd" to="$(var output/control_cmd)"/>

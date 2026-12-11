@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <numeric>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -282,6 +283,10 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("trajectory_pose_source must be odometry or tf");
   }
   trajectory_pose_from_tf_ = pose_source == "tf";
+  num_output_trajectories_ = declare_parameter<int>("num_output_trajectories");
+  if (num_output_trajectories_ < 1 || num_output_trajectories_ > kEgoModes) {
+    throw std::invalid_argument("num_output_trajectories must be in [1, 3]");
+  }
   if (trajectory_pose_from_tf_ || odometry_pose_) {
     candidates_pub_ =
       create_publisher<CandidateTrajectories>("~/output/trajectories", rclcpp::QoS(1));
@@ -1050,7 +1055,12 @@ void MeteorNode::publish_ego(const std_msgs::msg::Header & header, const OutMap 
     }
     if (T) {
       CandidateTrajectories msg;
-      for (int m = 0; m < kEgoModes; ++m) {
+      // highest mode logit first (raw scores, no hysteresis); keep the num_output_trajectories best
+      int order[kEgoModes];
+      std::iota(order, order + kEgoModes, 0);
+      std::stable_sort(order, order + kEgoModes, [&](int a, int b) { return logits[a] > logits[b]; });
+      for (int r = 0; r < num_output_trajectories_; ++r) {
+        const int m = order[r];
         auto traj = make_path(m);
         for (auto & p : traj.points) {
           tf2::Transform pt;

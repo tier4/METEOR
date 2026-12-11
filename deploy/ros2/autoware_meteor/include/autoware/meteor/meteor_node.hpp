@@ -114,6 +114,7 @@ private:
   bool odometry_pose_{};  // velocity_topic_type odometry: ego_hist_ poses are in odom_frame_ (map)
   bool trajectory_pose_from_tf_{};      // trajectories: ego pose from TF instead of Odometry
   std::string trajectory_global_frame_;  // trajectories frame with TF (Odometry: its header frame)
+  int num_output_trajectories_{};  // trajectories: the N ego modes with the highest logits (1..3)
 
   // inputs
   std::vector<image_transport::Subscriber> image_subs_;
