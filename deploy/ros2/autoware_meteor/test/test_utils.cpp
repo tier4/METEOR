@@ -196,3 +196,17 @@ TEST(MeteorUtils, ArgmaxAndExpectedDepth)
   autoware::meteor::expected_depth(lg.data(), 64, 1, bins.data(), &d);
   EXPECT_NEAR(d, bins[10], 1e-4);
 }
+
+TEST(MeteorUtils, EgoPoseAt)
+{
+  const std::vector<autoware::meteor::EgoSample> s = {
+    {1.0, 0.0, 0.0, 3.0, 2.0}, {2.0, 10.0, 4.0, -3.0, 4.0}};
+  const auto m = autoware::meteor::ego_pose_at(s, 1.25);
+  EXPECT_NEAR(m.x, 2.5, 1e-9);
+  EXPECT_NEAR(m.y, 1.0, 1e-9);
+  EXPECT_NEAR(m.v, 2.5, 1e-9);
+  // yaw along the shorter arc across +-pi: 3 -> -3 (+0.283 rad), a quarter of the way
+  EXPECT_NEAR(m.yaw, 3.0 + 0.25 * (2 * M_PI - 6.0), 1e-9);
+  EXPECT_EQ(autoware::meteor::ego_pose_at(s, 0.5).x, 0.0);   // before the first sample: clamped
+  EXPECT_EQ(autoware::meteor::ego_pose_at(s, 9.0).x, 10.0);  // after the last: held
+}

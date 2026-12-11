@@ -85,6 +85,10 @@ struct EgoSample
   double t, x, y, yaw, v;
 };
 
+// pose / speed at time t, linear in t between samples (yaw along the shorter arc); clamped to the
+// first / last sample outside [s.front().t, s.back().t]. `s` must be non-empty and ascending in t.
+EgoSample ego_pose_at(const std::vector<EgoSample> & s, double t);
+
 // bevlane/dataset.py rmap_inputs "hist" (METEOR2 input ego_hist [32]): poses at t - 0.5 k, k = 0..9,
 // linearly interpolated from `s` (ascending t); row k (newest first) = (speed / 10, long. accel / 3,
 // yaw rate / 0.5, curvature / 0.1) over [t - 0.5 (k + 1), t - 0.5 k], clipped as in training.

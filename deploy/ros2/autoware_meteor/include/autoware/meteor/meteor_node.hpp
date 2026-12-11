@@ -15,6 +15,7 @@
 #include <autoware_control_msgs/msg/control.hpp>
 #include <autoware_internal_debug_msgs/msg/float32_multi_array_stamped.hpp>
 #include <autoware_internal_debug_msgs/msg/float64_stamped.hpp>
+#include <autoware_internal_planning_msgs/msg/candidate_trajectories.hpp>
 #include <autoware_perception_msgs/msg/detected_objects.hpp>
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 #include <geometry_msgs/msg/twist.hpp>
@@ -109,6 +110,11 @@ private:
   bool use_lidar_{};
   int prev_ego_mode_ = -1;
   std::mt19937_64 uuid_rng_{std::random_device{}()};  // PredictedObject ids (untracked)
+  unique_identifier_msgs::msg::UUID generator_uuid_;  // CandidateTrajectories generator (random per node)
+  bool odometry_pose_{};  // velocity_topic_type odometry: ego_hist_ poses are in odom_frame_ (map)
+  bool trajectory_pose_from_tf_{};      // trajectories: ego pose from TF instead of Odometry
+  std::string trajectory_global_frame_;  // trajectories frame with TF (Odometry: its header frame)
+  int num_output_trajectories_{};  // trajectories: the N ego modes with the highest logits (1..3)
 
   // inputs
   std::vector<image_transport::Subscriber> image_subs_;
@@ -128,6 +134,8 @@ private:
   std::vector<Calib> calib_;  // worker only
   std::optional<std::pair<rclcpp::Time, float>> speed_;
   std::vector<EgoSample> ego_hist_;  // last ~5 s of ego motion (METEOR2 acc / ego_hist inputs)
+  double odom_z_{};          // latest Odometry z (EgoSample is 2D)
+  std::string odom_frame_;   // latest Odometry header.frame_id
   sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_cloud_;
   bool pending_ = false;
   bool stop_ = false;
@@ -139,6 +147,8 @@ private:
   rclcpp::Publisher<autoware_perception_msgs::msg::PredictedObjects>::SharedPtr predicted_objects_pub_;
   rclcpp::Publisher<autoware_perception_msgs::msg::DetectedObjects>::SharedPtr unknown_objects_pub_;
   rclcpp::Publisher<autoware_planning_msgs::msg::Trajectory>::SharedPtr trajectory_pub_;
+  rclcpp::Publisher<autoware_internal_planning_msgs::msg::CandidateTrajectories>::SharedPtr
+    candidates_pub_;
   rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float32MultiArrayStamped>::SharedPtr ego_command_pub_;
   rclcpp::Publisher<autoware_control_msgs::msg::Control>::SharedPtr control_cmd_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr twist_cmd_pub_;

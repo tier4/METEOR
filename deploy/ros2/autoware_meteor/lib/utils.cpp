@@ -250,12 +250,10 @@ std::vector<Box3D> decode_boxes_meteor2(
   return out;
 }
 
-namespace
-{
-// pose / speed at time t, linear in t (yaw along the shorter arc); t after the last sample holds it
-EgoSample sample_at(const std::vector<EgoSample> & s, double t)
+EgoSample ego_pose_at(const std::vector<EgoSample> & s, double t)
 {
   if (t >= s.back().t) return s.back();
+  if (t <= s.front().t) return s.front();
   const auto it = std::upper_bound(
     s.begin(), s.end(), t, [](double v, const EgoSample & e) { return v < e.t; });
   const auto & a = *(it - 1);
@@ -264,7 +262,6 @@ EgoSample sample_at(const std::vector<EgoSample> & s, double t)
   const double dyaw = std::atan2(std::sin(b.yaw - a.yaw), std::cos(b.yaw - a.yaw));
   return {t, a.x + r * (b.x - a.x), a.y + r * (b.y - a.y), a.yaw + r * dyaw, a.v + r * (b.v - a.v)};
 }
-}  // namespace
 
 std::array<float, 32> ego_history(const std::vector<EgoSample> & s, double t)
 {
@@ -273,7 +270,7 @@ std::array<float, 32> ego_history(const std::vector<EgoSample> & s, double t)
   std::optional<EgoSample> P[10];
   for (int k = 0; k < 10; ++k) {
     const double tk = t - 0.5 * k;
-    if (tk >= s.front().t - 1e-6) P[k] = sample_at(s, tk);
+    if (tk >= s.front().t - 1e-6) P[k] = ego_pose_at(s, tk);
   }
   std::optional<std::pair<double, double>> vel[9];  // (speed, yaw rate) over [t-0.5(k+1), t-0.5k]
   for (int k = 0; k < 9; ++k) {
@@ -296,7 +293,7 @@ std::array<float, 32> ego_history(const std::vector<EgoSample> & s, double t)
 float causal_acc(const std::vector<EgoSample> & s, double t, double window)
 {
   if (s.empty() || t - window < s.front().t - 1e-6) return 0.f;
-  const double a = (sample_at(s, t).v - sample_at(s, t - window).v) / window;
+  const double a = (ego_pose_at(s, t).v - ego_pose_at(s, t - window).v) / window;
   return std::isfinite(a) ? static_cast<float>(std::clamp(a, -8.0, 8.0)) : 0.f;
 }
 
