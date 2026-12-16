@@ -22,7 +22,9 @@
 #include <numeric>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <functional>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -212,6 +214,28 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("anchor_camera_id must be in [0, " + std::to_string(n_cams_) + ")");
   }
   anchor_camera_id_ = static_cast<size_t>(anchor);
+  absent_.assign(n_cams_, false);
+  for (const auto c : declare_parameter<std::vector<int64_t>>("input.absent_cameras", std::vector<int64_t>{})) {
+    if (c < 0 || static_cast<size_t>(c) >= n_cams_ || static_cast<size_t>(c) == anchor_camera_id_) {
+      throw std::invalid_argument("input.absent_cameras: " + std::to_string(c) +
+        " must be a slot in [0, " + std::to_string(n_cams_) + ") other than anchor_camera_id");
+    }
+    absent_[static_cast<size_t>(c)] = true;
+  }
+  // stand-in geometry: bevlane/dataset.py _CAM_FALLBACK (slot -> slot), else the first present slot
+  const std::map<size_t, size_t> fallback{{7, 3}, {6, 0}, {3, 4}, {0, 6}};
+  geom_src_.resize(n_cams_);
+  for (size_t i = 0; i < n_cams_; ++i) {
+    geom_src_[i] = i;
+    if (!absent_[i]) continue;
+    const auto f = fallback.find(i);
+    if (f != fallback.end() && f->second < n_cams_ && !absent_[f->second]) {
+      geom_src_[i] = f->second;
+    } else {
+      geom_src_[i] = static_cast<size_t>(std::find(absent_.begin(), absent_.end(), false) - absent_.begin());
+    }
+    RCLCPP_INFO(get_logger(), "camera slot %zu absent: fed blank, geometry of slot %zu", i, geom_src_[i]);
+  }
 
   image_hist_.resize(n_cams_);
   pending_set_.resize(n_cams_);
@@ -353,6 +377,7 @@ MeteorNode::~MeteorNode()
 
 void MeteorNode::on_image(size_t cam, const sensor_msgs::msg::Image::ConstSharedPtr & msg)
 {
+  if (absent_[cam]) return;  // configured absent: its subscriber input is ignored
   {
     std::lock_guard<std::mutex> lk(mtx_);
     if (cam == anchor_camera_id_ &&
@@ -381,14 +406,21 @@ void MeteorNode::on_image(size_t cam, const sensor_msgs::msg::Image::ConstShared
     }
     // Trigger once per anchor stamp, as soon as every camera holds an image within the sync window:
     // on the anchor itself, or on the camera that completes the set later (any arrival order).
-    std::vector<std::vector<double>> stamps(n_cams_);
+    // match over the present slots only (absent slots stay null in the set)
+    std::vector<size_t> present;
+    std::vector<std::vector<double>> stamps;
+    size_t anchor = 0;
     for (size_t c = 0; c < n_cams_; ++c) {
-      for (const auto & m : image_hist_[c]) stamps[c].push_back(rclcpp::Time(m->header.stamp).seconds());
+      if (absent_[c]) continue;
+      if (c == anchor_camera_id_) anchor = present.size();
+      present.push_back(c);
+      stamps.emplace_back();
+      for (const auto & m : image_hist_[c]) stamps.back().push_back(rclcpp::Time(m->header.stamp).seconds());
     }
-    const auto pick = match_camera_set(stamps, anchor_camera_id_, last_anchor_stamp_, max_camera_time_diff_);
+    const auto pick = match_camera_set(stamps, anchor, last_anchor_stamp_, max_camera_time_diff_);
     if (pick.empty()) return;
-    last_anchor_stamp_ = stamps[anchor_camera_id_][pick[anchor_camera_id_]];
-    for (size_t c = 0; c < n_cams_; ++c) pending_set_[c] = image_hist_[c][pick[c]];
+    last_anchor_stamp_ = stamps[anchor][pick[anchor]];
+    for (size_t k = 0; k < present.size(); ++k) pending_set_[present[k]] = image_hist_[present[k]][pick[k]];
     if (pending_) ++dropped_;  // keep newest: the unprocessed request is replaced
     pending_ = true;
   }
@@ -398,6 +430,7 @@ void MeteorNode::on_image(size_t cam, const sensor_msgs::msg::Image::ConstShared
 void MeteorNode::on_ffmpeg_packet(
   size_t cam, const ffmpeg_image_transport_msgs::msg::FFMPEGPacket::ConstSharedPtr & msg)
 {
+  if (absent_[cam]) return;  // configured absent: no decode
   std::vector<std::pair<int64_t, cv::Mat>> frames;
   try {
     decoders_[cam]->decode(msg->encoding, msg->data.data(), msg->data.size(),
@@ -417,6 +450,7 @@ void MeteorNode::on_ffmpeg_packet(
 
 void MeteorNode::on_camera_info(size_t cam, const sensor_msgs::msg::CameraInfo::ConstSharedPtr & msg)
 {
+  if (absent_[cam]) return;  // stays null: marks the slot absent downstream
   std::lock_guard<std::mutex> lk(mtx_);
   camera_infos_[cam] = msg;
 }
@@ -453,6 +487,13 @@ bool MeteorNode::fill_image_slot(const std::vector<sensor_msgs::msg::Image::Cons
   cv::parallel_for_(cv::Range(0, static_cast<int>(imgs.size())), [&](const cv::Range & range) {
     for (int i = range.start; i < range.end; ++i) {
       try {
+        uint8_t * base = slot + static_cast<size_t>(i) * 3 * plane;
+        if (!imgs[i]) {
+          // absent camera: uint8 ImageNet mean = 0 after the in-graph (x/255 - mean)/std, as training
+          const uint8_t mean_rgb[3] = {124, 116, 104};
+          for (int ch = 0; ch < 3; ++ch) std::memset(base + ch * plane, mean_rgb[ch], plane);
+          continue;
+        }
         auto src = cv_bridge::toCvShare(imgs[i], "rgb8")->image;
         cv::Mat rgb = src;
         if (src.cols != W || src.rows != H) {
@@ -466,7 +507,6 @@ bool MeteorNode::fill_image_slot(const std::vector<sensor_msgs::msg::Image::Cons
           cv::remap(rgb, und, calib_[i].map1, calib_[i].map2, cv::INTER_LINEAR);
           rgb = und;
         }
-        uint8_t * base = slot + static_cast<size_t>(i) * 3 * plane;
         cv::Mat ch[3] = {
           cv::Mat(H, W, CV_8UC1, base), cv::Mat(H, W, CV_8UC1, base + plane),
           cv::Mat(H, W, CV_8UC1, base + 2 * plane)};
@@ -571,14 +611,15 @@ void MeteorNode::worker_loop()
     try {
       // all cameras present and within the sync window
       bool complete = true;
-      for (size_t i = 0; i < n_cams_; ++i) complete = complete && imgs[i] && infos[i];
+      for (size_t i = 0; i < n_cams_; ++i) complete = complete && (absent_[i] || (imgs[i] && infos[i]));
       if (!complete) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "waiting for all %zu cameras + camera_info", n_cams_);
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "waiting for all present cameras + camera_info");
         continue;
       }
       const rclcpp::Time stamp(imgs[anchor_camera_id_]->header.stamp);
       double lo = stamp.seconds(), hi = lo;
       for (const auto & m : imgs) {
+        if (!m) continue;  // absent slot
         const double s = rclcpp::Time(m->header.stamp).seconds();
         lo = std::min(lo, s);
         hi = std::max(hi, s);
@@ -592,6 +633,7 @@ void MeteorNode::worker_loop()
       // calibration: K from CameraInfo (scaled to the model input), T_cam_ego from TF; cached once
       bool calib_ready = true;
       for (size_t i = 0; i < n_cams_; ++i) {
+        if (absent_[i]) continue;  // copied from its stand-in below
         auto & c = calib_[i];
         if (!c.ready) {
           std::array<double, 9> k;
@@ -620,6 +662,11 @@ void MeteorNode::worker_loop()
         std::copy(c.T_cam_ego.begin(), c.T_cam_ego.end(), Tc.begin() + i * 16);
       }
       if (!calib_ready) continue;
+      for (size_t i = 0; i < n_cams_; ++i) {
+        if (!absent_[i]) continue;
+        std::copy_n(K.begin() + geom_src_[i] * 9, 9, K.begin() + i * 9);
+        std::copy_n(Tc.begin() + geom_src_[i] * 16, 16, Tc.begin() + i * 16);
+      }
 
       const auto v0 = latest_speed(stamp);
       if (!v0) {
@@ -833,7 +880,7 @@ void MeteorNode::publish_camera_heads(
       seg_buf.resize(n_cams_ * h * w);
       cv::parallel_for_(cv::Range(0, static_cast<int>(n_cams_)), [&](const cv::Range & r) {
         for (int i = r.start; i < r.end; ++i) {
-          if (seg_pubs_[i]->get_subscription_count() == 0) continue;
+          if (absent_[i] || seg_pubs_[i]->get_subscription_count() == 0) continue;
           argmax_channels(lg + i * C * h * w, C, h * w, seg_buf.data() + i * h * w);
         }
       });
@@ -842,7 +889,7 @@ void MeteorNode::publish_camera_heads(
       seg = u8(out, "seg2d");
     }
     for (size_t i = 0; i < n_cams_; ++i) {
-      if (seg_pubs_[i]->get_subscription_count() == 0) continue;
+      if (absent_[i] || seg_pubs_[i]->get_subscription_count() == 0) continue;
       Image img;
       img.header = cam_header(i);
       img.height = static_cast<uint32_t>(h);
@@ -873,6 +920,7 @@ void MeteorNode::publish_camera_heads(
       dm_buf.resize(n_cams_ * n);
       cv::parallel_for_(cv::Range(0, static_cast<int>(n_cams_)), [&](const cv::Range & r) {
         for (int i = r.start; i < r.end; ++i) {
+          if (absent_[i]) continue;  // blank slot: never published or lifted
           expected_depth(lg + i * D * n, D, n, depth_bins_.data(), dm_buf.data() + i * n);
         }
       });
@@ -881,7 +929,7 @@ void MeteorNode::publish_camera_heads(
       dm = as_f32(out, "depth_mean", dm_buf);
     }
     for (size_t i = 0; i < n_cams_; ++i) {
-      if (depth_pubs_[i]->get_subscription_count() == 0) continue;
+      if (absent_[i] || depth_pubs_[i]->get_subscription_count() == 0) continue;
       Image img;
       img.header = cam_header(i);
       img.height = static_cast<uint32_t>(dm_h);
@@ -911,10 +959,13 @@ void MeteorNode::publish_camera_heads(
     scales[s] = {f32(out, hn), f32(out, rn), static_cast<int>(hs[1]), static_cast<int>(hs[2]),
                  static_cast<int>(hs[3]), static_cast<int>(hs[4])};
   }
-  const auto b2d = decode_boxes2d_ms(scales, score_threshold_2d_, topk_2d_);
+  auto b2d = decode_boxes2d_ms(scales, score_threshold_2d_, topk_2d_);
+  for (size_t i = 0; i < n_cams_ && i < b2d.size(); ++i) {
+    if (absent_[i]) b2d[i].clear();  // blank image: no 2D boxes, nothing to lift
+  }
 
   for (size_t i = 0; want_2d && i < n_cams_ && i < b2d.size(); ++i) {
-    if (objects2d_pubs_[i]->get_subscription_count() == 0) continue;
+    if (absent_[i] || objects2d_pubs_[i]->get_subscription_count() == 0) continue;
     DetectedObjectsWithFeature msg;
     msg.header = cam_header(i);
     // ROIs in the source image pixels (camera_info size), as the yolox node publishes them

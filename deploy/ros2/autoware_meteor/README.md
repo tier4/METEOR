@@ -154,6 +154,7 @@ node refuses to start.
 | `input.image_topics[i]` | `/sensing/camera/camera{i}/image_rect_color` | `sensor_msgs/Image` (via `image_transport`), or `ffmpeg_image_transport_msgs/FFMPEGPacket` with `image_transport: ffmpeg` (`config/meteor_topics_ffmpeg.param.yaml`: `/sensing/camera/camera{i}/image_raw/compressed`) |
 | `input.camera_info_topics[i]` | `/sensing/camera/camera{i}/camera_info` | `sensor_msgs/CameraInfo` |
 | `input.velocity_topic` | `/localization/kinematic_state` | `nav_msgs/Odometry` or `autoware_vehicle_msgs/VelocityReport` (`velocity_topic_type`) |
+| `input.absent_cameras` | none (`[]`) | slot indices with no camera on this rig (not the anchor): their topics are ignored, the slot gets an image that normalises to 0 (uint8 124, 116, 104) and the `K` / `T_cam_ego` of a stand-in slot (training `_CAM_FALLBACK`: 7→3, 6→0, 3→4, 0→6, else the first present slot), its `camera{i}/*` outputs stay silent. Example: `[3, 6, 7]` for a 5-camera rig |
 | `input.pointcloud_topic` | `/sensing/lidar/concatenated/pointcloud` | `sensor_msgs/PointCloud2` (only if `use_lidar` and the engine has `lidar_bev`) |
 | TF | `base_link` → each `CameraInfo.header.frame_id`, and → the cloud frame | `/tf`, `/tf_static` |
 
@@ -194,7 +195,7 @@ accel −0.09 m/s², 6 s path ≤ 0.35 m vs the pose-based history). Rows withou
   is used if its stamp is within `max_lidar_time_diff` of the camera set; otherwise the node runs
   camera-only.
 - **Sync**: the last 3 images of every camera are kept. For each new `anchor_camera_id` stamp, inference
-  is triggered once, as soon as every camera holds an image whose stamps span at most
+  is triggered once, as soon as every present camera (not in `input.absent_cameras`) holds an image whose stamps span at most
   `max_camera_time_diff` with it (on whichever camera completes the set: any arrival order, up to 2
   frames of arrival jitter). An anchor image that leaves the history unmatched logs "no camera set within
   max_camera_time_diff". An anchor stamp going back (bag replayed or looped) resets the sync. One set is

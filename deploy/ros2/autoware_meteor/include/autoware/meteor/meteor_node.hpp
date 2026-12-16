@@ -93,6 +93,10 @@ private:
   // parameters
   std::string base_frame_;
   size_t anchor_camera_id_{};
+  // slots with no camera on this rig: fed the image that normalises to 0 and a stand-in camera's
+  // K / T_cam_ego (geom_src_), as bevlane/dataset.py does for cameras a recording lacks
+  std::vector<bool> absent_;
+  std::vector<size_t> geom_src_;
   double max_camera_time_diff_{};
   double max_velocity_age_{};
   double max_lidar_time_diff_{};
