@@ -7,7 +7,11 @@
     engine_path: $(var model_path)/meteor2_gather_mixed.engine
     use_cuda_graph: false  # true needs an engine built with --max-aux-streams 0
     gpu_id: 0
-    image_transport: raw  # or compressed
+    # raw | compressed (image_transport plugins) | ffmpeg (ffmpeg_image_transport_msgs/FFMPEGPacket on the
+    # topic itself, decoded in the node with libavcodec; use config/meteor_topics_ffmpeg.param.yaml).
+    # meteor.launch.xml overrides image_transport and undistort with its launch args of the same name.
+    image_transport: raw
+    undistort: false  # remap each image with its camera_info (distortion_model, D, K); the network gets K
     anchor_camera_id: 0  # slot that triggers inference; pick the camera that arrives last
     max_camera_time_diff: 0.05  # [s] reject the set if max(stamp) - min(stamp) exceeds this
     velocity_topic_type: odometry  # odometry (pose-based ego history, as in training) | velocity_report

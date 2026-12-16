@@ -1,11 +1,12 @@
 // METEOR TensorRT node: N cameras (+ optional point cloud) -> every head of the network:
 // 3D / predicted / unknown objects, ego trajectory + command, lane / risk grids, occupancy,
 // traffic light, and per camera 2D objects, semantic mask and metric depth.
-// Design: IMPLEMENTATION_PLAN.md (callbacks only store the newest message; one worker thread
+// Design: docs/ROS2_NODE.md (callbacks only store the newest message; one worker thread
 // owns the engine and runs convert -> infer -> decode -> publish; keep-newest drop policy).
 #ifndef AUTOWARE__METEOR__METEOR_NODE_HPP_
 #define AUTOWARE__METEOR__METEOR_NODE_HPP_
 
+#include "autoware/meteor/ffmpeg_decoder.hpp"
 #include "autoware/meteor/utils.hpp"
 #include "meteor_rt.hpp"
 
@@ -21,6 +22,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <autoware_planning_msgs/msg/trajectory.hpp>
 #include <autoware_vehicle_msgs/msg/velocity_report.hpp>
+#include <ffmpeg_image_transport_msgs/msg/ffmpeg_packet.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -35,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -58,10 +61,13 @@ private:
   {
     std::array<float, 9> K{};
     std::array<float, 16> T_cam_ego{};
+    cv::Mat map1, map2;  // undistortion maps at the model input size (undistort only)
     bool ready = false;
   };
 
   void on_image(size_t cam, const sensor_msgs::msg::Image::ConstSharedPtr & msg);
+  void on_ffmpeg_packet(
+    size_t cam, const ffmpeg_image_transport_msgs::msg::FFMPEGPacket::ConstSharedPtr & msg);
   void on_camera_info(size_t cam, const sensor_msgs::msg::CameraInfo::ConstSharedPtr & msg);
   void worker_loop();
   bool update_extrinsics(size_t cam, const std::string & frame);  // worker only
@@ -99,6 +105,7 @@ private:
   int topk_2d_{};
   std::set<int> hidden_2d_classes_;
   int gpu_id_{};
+  bool undistort_{};  // remap each image with its camera_info (K, D); the network gets K
 
   // engine (constructed in the ctor so load errors reach the component loader;
   // used only by the worker thread afterwards)
@@ -118,6 +125,11 @@ private:
 
   // inputs
   std::vector<image_transport::Subscriber> image_subs_;
+  // image_transport ffmpeg: FFMPEGPacket subscriptions, one decoder each (used only in that camera's
+  // callback group: every packet is decoded in order, keep-newest applies to the decoded images)
+  std::vector<rclcpp::Subscription<ffmpeg_image_transport_msgs::msg::FFMPEGPacket>::SharedPtr>
+    ffmpeg_subs_;
+  std::vector<std::unique_ptr<FfmpegDecoder>> decoders_;
   std::vector<rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr> info_subs_;
   rclcpp::Subscription<autoware_vehicle_msgs::msg::VelocityReport>::SharedPtr velocity_report_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_sub_;
@@ -129,7 +141,11 @@ private:
   // state shared between callbacks and the worker (guarded by mtx_)
   std::mutex mtx_;
   std::condition_variable cv_;
-  std::vector<sensor_msgs::msg::Image::ConstSharedPtr> latest_images_;
+  // last kSyncDepth images per camera: arrival jitter can exceed one frame period, so a camera may hold
+  // frame N+1 before another delivers frame N (match_camera_set picks a matching set from these)
+  static constexpr size_t kSyncDepth = 3;
+  std::vector<std::deque<sensor_msgs::msg::Image::ConstSharedPtr>> image_hist_;
+  std::vector<sensor_msgs::msg::Image::ConstSharedPtr> pending_set_;  // matched set for the worker
   std::vector<sensor_msgs::msg::CameraInfo::ConstSharedPtr> camera_infos_;
   std::vector<Calib> calib_;  // worker only
   std::optional<std::pair<rclcpp::Time, float>> speed_;
@@ -138,6 +154,7 @@ private:
   std::string odom_frame_;   // latest Odometry header.frame_id
   sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_cloud_;
   bool pending_ = false;
+  double last_anchor_stamp_ = -1.0;  // [s] anchor stamp of the last matched set
   bool stop_ = false;
   uint64_t dropped_ = 0;
   std::thread worker_;

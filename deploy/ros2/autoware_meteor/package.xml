@@ -17,6 +17,8 @@
   <depend>autoware_planning_msgs</depend>
   <depend>autoware_vehicle_msgs</depend>
   <depend>cv_bridge</depend>
+  <depend>ffmpeg</depend>
+  <depend>ffmpeg_image_transport_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>image_transport</depend>
   <depend>nav_msgs</depend>

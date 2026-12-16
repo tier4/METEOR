@@ -29,6 +29,13 @@ std::array<float, 9> scale_intrinsics(
 // (log1p count, max z, mean z, occupancy), z clipped to [-1, 4]. `out` is overwritten.
 void raster_lidar_bev(const std::vector<std::array<float, 3>> & pts, float * out);
 
+// Camera set matching. stamps[c] = stamps [s] of the images held for camera c (any order). Tries the
+// anchor camera's stamps newer than `after`, newest first; picks for every camera the image closest to
+// that anchor stamp and accepts the set when max - min of the picked stamps <= tol. Returns the picked
+// index per camera (index into stamps[c]), or an empty vector when no anchor stamp gives such a set.
+std::vector<size_t> match_camera_set(
+  const std::vector<std::vector<double>> & stamps, size_t anchor, double after, double tol);
+
 // Ego plan mode: argmax of the 3 logits with `hysteresis` added to `prev_mode` (render.cpp).
 int select_ego_mode(const float * logits, int n_modes, int prev_mode, float hysteresis);
 

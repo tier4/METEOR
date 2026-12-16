@@ -11,7 +11,9 @@ set(METEOR_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../cpp" CACHE PATH "METEOR de
 find_package(CUDAToolkit)
 find_library(NVINFER nvinfer)
 find_library(NVINFER_PLUGIN nvinfer_plugin)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
 
 if(NOT (CUDAToolkit_FOUND AND NVINFER))
   message(WARNING "CUDA or TensorRT not found: autoware_meteor is not built")
@@ -28,6 +30,12 @@ add_library(autoware_meteor_utils SHARED lib/utils.cpp)
 target_include_directories(autoware_meteor_utils PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<BUILD_INTERFACE:${METEOR_CPP_DIR}>)
 
+# FFMPEGPacket decoding (libavcodec) + undistortion maps: no CUDA / TensorRT / ROS, unit-tested on CPU
+add_library(autoware_meteor_ffmpeg SHARED lib/ffmpeg_decoder.cpp)
+target_include_directories(autoware_meteor_ffmpeg PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(autoware_meteor_ffmpeg PkgConfig::LIBAV ${OpenCV_LIBRARIES})
+
 ament_auto_add_library(autoware_meteor_lib SHARED
   ${METEOR_CPP_DIR}/meteor_rt.cpp
   ${METEOR_CPP_DIR}/decode.cpp
@@ -39,18 +47,21 @@ target_link_libraries(autoware_meteor_lib
 ament_auto_add_library(autoware_meteor_component SHARED src/meteor_node.cpp)
 target_include_directories(autoware_meteor_component PRIVATE ${METEOR_CPP_DIR})
 target_link_libraries(autoware_meteor_component
-  autoware_meteor_lib autoware_meteor_utils ${OpenCV_LIBRARIES} CUDA::cudart)
+  autoware_meteor_lib autoware_meteor_utils autoware_meteor_ffmpeg ${OpenCV_LIBRARIES} CUDA::cudart)
 
 rclcpp_components_register_node(autoware_meteor_component
   PLUGIN "autoware::meteor::MeteorNode"
   EXECUTABLE autoware_meteor_node
+  EXECUTOR MultiThreadedExecutor  # per-camera callback groups decode FFMPEGPacket streams in parallel
 )
 
-install(TARGETS autoware_meteor_utils LIBRARY DESTINATION lib)
+install(TARGETS autoware_meteor_utils autoware_meteor_ffmpeg LIBRARY DESTINATION lib)
 
 if(BUILD_TESTING)
   ament_add_gtest(test_meteor_utils test/test_utils.cpp)
   target_link_libraries(test_meteor_utils autoware_meteor_utils)
+  ament_add_gtest(test_meteor_ffmpeg_decoder test/test_ffmpeg_decoder.cpp)
+  target_link_libraries(test_meteor_ffmpeg_decoder autoware_meteor_ffmpeg)
 endif()
 
 install(PROGRAMS scripts/scene_player.py scripts/scene_to_bag.py DESTINATION lib/${PROJECT_NAME})

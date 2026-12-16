@@ -335,4 +335,37 @@ void expected_depth(const float * logit, int D, size_t plane, const float * bins
   }
 }
 
+std::vector<size_t> match_camera_set(
+  const std::vector<std::vector<double>> & stamps, size_t anchor, double after, double tol)
+{
+  const auto & as = stamps[anchor];
+  std::vector<size_t> order(as.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return as[a] > as[b]; });
+  for (const size_t ai : order) {
+    const double ta = as[ai];
+    if (ta <= after) break;
+    std::vector<size_t> pick(stamps.size());
+    double lo = ta, hi = ta;
+    bool ok = true;
+    for (size_t c = 0; c < stamps.size() && ok; ++c) {
+      if (c == anchor) {
+        pick[c] = ai;
+        continue;
+      }
+      if (stamps[c].empty()) return {};  // a camera has no image yet: no set at all
+      size_t best = 0;
+      for (size_t j = 1; j < stamps[c].size(); ++j) {
+        if (std::abs(stamps[c][j] - ta) < std::abs(stamps[c][best] - ta)) best = j;
+      }
+      pick[c] = best;
+      lo = std::min(lo, stamps[c][best]);
+      hi = std::max(hi, stamps[c][best]);
+      ok = hi - lo <= tol;
+    }
+    if (ok) return pick;
+  }
+  return {};
+}
+
 }  // namespace autoware::meteor

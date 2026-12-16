@@ -160,7 +160,9 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
   box_height_ = {static_cast<float>(heights[0]), static_cast<float>(heights[1])};
   ego_mode_hysteresis_ = static_cast<float>(declare_parameter<double>("ego_mode_hysteresis"));
   gpu_id_ = static_cast<int>(declare_parameter<int64_t>("gpu_id"));
+  // raw / compressed (image_transport plugins) or ffmpeg (FFMPEGPacket, decoded in the node)
   const auto transport = declare_parameter<std::string>("image_transport");
+  undistort_ = declare_parameter<bool>("undistort");
   score_threshold_2d_ = static_cast<float>(declare_parameter<double>("score_threshold_2d"));
   topk_2d_ = static_cast<int>(declare_parameter<int64_t>("topk_2d_per_camera"));
   for (const auto c : declare_parameter<std::vector<int64_t>>("hidden_2d_classes")) {
@@ -211,7 +213,8 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
   }
   anchor_camera_id_ = static_cast<size_t>(anchor);
 
-  latest_images_.resize(n_cams_);
+  image_hist_.resize(n_cams_);
+  pending_set_.resize(n_cams_);
   camera_infos_.resize(n_cams_);
   calib_.resize(n_cams_);
   for (size_t i = 0; i < n_cams_; ++i) {
@@ -219,10 +222,21 @@ MeteorNode::MeteorNode(const rclcpp::NodeOptions & options)
     camera_groups_.push_back(group);
     rclcpp::SubscriptionOptions so;
     so.callback_group = group;
-    image_subs_.push_back(image_transport::create_subscription(
-      this, image_topics[i],
-      [this, i](const sensor_msgs::msg::Image::ConstSharedPtr & m) { on_image(i, m); }, transport,
-      rmw_qos_profile_sensor_data, so));
+    if (transport == "ffmpeg") {
+      decoders_.push_back(std::make_unique<FfmpegDecoder>());
+      // depth 10: a packet lost to a burst corrupts the stream up to the next keyframe
+      ffmpeg_subs_.push_back(create_subscription<ffmpeg_image_transport_msgs::msg::FFMPEGPacket>(
+        image_topics[i], rclcpp::SensorDataQoS().keep_last(10),
+        [this, i](const ffmpeg_image_transport_msgs::msg::FFMPEGPacket::ConstSharedPtr m) {
+          on_ffmpeg_packet(i, m);
+        },
+        so));
+    } else {
+      image_subs_.push_back(image_transport::create_subscription(
+        this, image_topics[i],
+        [this, i](const sensor_msgs::msg::Image::ConstSharedPtr & m) { on_image(i, m); }, transport,
+        rmw_qos_profile_sensor_data, so));
+    }
     info_subs_.push_back(create_subscription<sensor_msgs::msg::CameraInfo>(
       info_topics[i], rclcpp::SensorDataQoS(),
       [this, i](const sensor_msgs::msg::CameraInfo::ConstSharedPtr m) { on_camera_info(i, m); },
@@ -341,12 +355,64 @@ void MeteorNode::on_image(size_t cam, const sensor_msgs::msg::Image::ConstShared
 {
   {
     std::lock_guard<std::mutex> lk(mtx_);
-    latest_images_[cam] = msg;
-    if (cam != anchor_camera_id_) return;
+    if (cam == anchor_camera_id_ &&
+      rclcpp::Time(msg->header.stamp).seconds() < last_anchor_stamp_) {
+      // time went back (bag replayed or looped): start over, else no later stamp would ever match
+      // keep only images not newer than the new anchor (the new replay's), drop the old timeline
+      RCLCPP_WARN(get_logger(), "anchor camera stamp went back: camera sync reset");
+      const double t = rclcpp::Time(msg->header.stamp).seconds() + max_camera_time_diff_;
+      for (auto & h : image_hist_) {
+        h.erase(std::remove_if(h.begin(), h.end(), [t](const auto & m) {
+          return rclcpp::Time(m->header.stamp).seconds() > t;
+        }), h.end());
+      }
+      last_anchor_stamp_ = -1.0;
+    }
+    auto & hist = image_hist_[cam];
+    hist.push_back(msg);
+    if (hist.size() > kSyncDepth) {
+      if (cam == anchor_camera_id_ &&
+        rclcpp::Time(hist.front()->header.stamp).seconds() > last_anchor_stamp_) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "no camera set within max_camera_time_diff %.3f s for an anchor image (a camera missing, "
+          "late by > %zu frames, or out of sync)", max_camera_time_diff_, kSyncDepth - 1);
+      }
+      hist.pop_front();
+    }
+    // Trigger once per anchor stamp, as soon as every camera holds an image within the sync window:
+    // on the anchor itself, or on the camera that completes the set later (any arrival order).
+    std::vector<std::vector<double>> stamps(n_cams_);
+    for (size_t c = 0; c < n_cams_; ++c) {
+      for (const auto & m : image_hist_[c]) stamps[c].push_back(rclcpp::Time(m->header.stamp).seconds());
+    }
+    const auto pick = match_camera_set(stamps, anchor_camera_id_, last_anchor_stamp_, max_camera_time_diff_);
+    if (pick.empty()) return;
+    last_anchor_stamp_ = stamps[anchor_camera_id_][pick[anchor_camera_id_]];
+    for (size_t c = 0; c < n_cams_; ++c) pending_set_[c] = image_hist_[c][pick[c]];
     if (pending_) ++dropped_;  // keep newest: the unprocessed request is replaced
     pending_ = true;
   }
   cv_.notify_one();
+}
+
+void MeteorNode::on_ffmpeg_packet(
+  size_t cam, const ffmpeg_image_transport_msgs::msg::FFMPEGPacket::ConstSharedPtr & msg)
+{
+  std::vector<std::pair<int64_t, cv::Mat>> frames;
+  try {
+    decoders_[cam]->decode(msg->encoding, msg->data.data(), msg->data.size(),
+      rclcpp::Time(msg->header.stamp).nanoseconds(), (msg->flags & 1) != 0, frames);  // 1 = key
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "camera %zu (%s): %s", cam,
+      msg->encoding.c_str(), e.what());
+    return;
+  }
+  for (auto & [ts, rgb] : frames) {
+    std_msgs::msg::Header header;
+    header.stamp = rclcpp::Time(ts, RCL_ROS_TIME);  // stamp of the packet this frame came from
+    header.frame_id = msg->header.frame_id;
+    on_image(cam, cv_bridge::CvImage(header, "rgb8", rgb).toImageMsg());
+  }
 }
 
 void MeteorNode::on_camera_info(size_t cam, const sensor_msgs::msg::CameraInfo::ConstSharedPtr & msg)
@@ -393,6 +459,12 @@ bool MeteorNode::fill_image_slot(const std::vector<sensor_msgs::msg::Image::Cons
           // as the training data loader (bevlane/dataset.py): INTER_AREA down, INTER_CUBIC up
           const bool shrink = src.cols > W;
           cv::resize(src, rgb, cv::Size(W, H), 0, 0, shrink ? cv::INTER_AREA : cv::INTER_CUBIC);
+        }
+        if (undistort_) {
+          // at the model resolution (maps from the scaled K): ~6x fewer pixels than at 2880x1860
+          cv::Mat und;
+          cv::remap(rgb, und, calib_[i].map1, calib_[i].map2, cv::INTER_LINEAR);
+          rgb = und;
         }
         uint8_t * base = slot + static_cast<size_t>(i) * 3 * plane;
         cv::Mat ch[3] = {
@@ -491,7 +563,7 @@ void MeteorNode::worker_loop()
       cv_.wait(lk, [this] { return pending_ || stop_; });
       if (stop_) return;
       pending_ = false;
-      imgs = latest_images_;
+      imgs = pending_set_;
       infos = camera_infos_;
       dropped = dropped_;
     }
@@ -526,9 +598,16 @@ void MeteorNode::worker_loop()
           std::array<double, 12> p;
           std::copy(infos[i]->k.begin(), infos[i]->k.end(), k.begin());
           std::copy(infos[i]->p.begin(), infos[i]->p.end(), p.begin());
+          if (undistort_) p.fill(0.0);  // undistorted with new camera matrix = K: feed K, not P
           c.K = scale_intrinsics(
             k, p, static_cast<int>(infos[i]->width), static_cast<int>(infos[i]->height), img_w_,
             img_h_);
+          if (undistort_ && c.map1.empty()) {
+            // D is in normalised coordinates: the maps at the model resolution use the scaled K
+            const std::array<double, 9> ks{c.K[0], c.K[1], c.K[2], c.K[3], c.K[4], c.K[5], c.K[6],
+              c.K[7], c.K[8]};
+            undistort_maps(infos[i]->distortion_model, infos[i]->d, ks, img_w_, img_h_, c.map1, c.map2);
+          }
           c.ready = update_extrinsics(i, infos[i]->header.frame_id);
         }
         calib_ready = calib_ready && c.ready;
