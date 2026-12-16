@@ -226,7 +226,7 @@ subscriber.
 | `~/debug/processing_time_ms` | `autoware_internal_debug_msgs/Float64Stamped` | preprocess + inference + publish |
 | `~/debug/pipeline_latency_ms` | same | now − camera stamp |
 | `~/debug/dropped_frames` | same | camera sets dropped so far |
-| `~/debug/stage_time_ms` | `Float32MultiArrayStamped` | `[preprocess, infer, publish, total]` (infer = wall time of `MeteorRT::infer`: H2D + engine + D2H) |
+| `~/debug/stage_time_ms` | `Float32MultiArrayStamped` | `[preprocess, infer, publish, total]` (infer = wall time of `MeteorRT::infer`: H2D + engine + D2H). `ffmpeg` transport: the per-camera AV1 / H.264 decode runs in the subscription callbacks and is not included |
 
 ## Parameters
 
