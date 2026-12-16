@@ -11,7 +11,7 @@ LiDAR) still run: the node picks the decode from the engine's tensors (`ego_path
 - Composable node `autoware::meteor::MeteorNode`, standalone executable `autoware_meteor_node`.
 - Reuses the METEOR runtime in `deploy/cpp` (`meteor_rt.{hpp,cpp}`, `decode.{hpp,cpp}`); CMake compiles
   them from `../../cpp` (cache variable `METEOR_CPP_DIR`).
-- Design notes and progress: `IMPLEMENTATION_PLAN.md` at the repository root.
+- Design notes, not-implemented items and known limitations: `docs/ROS2_NODE.md` at the repository root.
 
 ## Requirements
 
@@ -19,11 +19,12 @@ LiDAR) still run: the node picks the decode from the engine's tensors (`ego_path
 |---|---|---|
 | OS | Ubuntu 24.04, x86_64 | Orin (aarch64) not built with this package yet |
 | ROS 2 | Jazzy | |
-| Autoware workspace | `pilot-auto.x2` install (overlay) | provides `autoware_cmake`, `autoware_perception_msgs`, `autoware_planning_msgs`, `autoware_vehicle_msgs`, `autoware_internal_debug_msgs`, `tier4_perception_msgs` |
+| Autoware workspace | `pilot-auto.x2` install (overlay) | provides `autoware_cmake`, `autoware_perception_msgs`, `autoware_planning_msgs`, `autoware_vehicle_msgs`, `autoware_internal_debug_msgs`, `tier4_perception_msgs`, `ffmpeg_image_transport_msgs` |
 | CUDA | 12.8 (`/usr/local/cuda`) | any CUDA 12.x matching your TensorRT build should work; only 12.8 tested |
 | TensorRT | 10.8.0.43 (C++ libs + headers, `libnvinfer`, `libnvinfer_plugin`, `libnvonnxparser`) | ≥ 8.6 can build the engine; the node was only tested with 10.8. No Python `tensorrt` or `trtexec` needed |
 | GPU / driver | RTX 4090, driver 620.70 | METEOR2: mixed fp16 / fp32 engine; v157: fp16 |
-| OpenCV | 4.6 (`core`, `imgproc`) | system package |
+| OpenCV | 4.6 (`core`, `imgproc`, `calib3d`) | system package |
+| FFmpeg libs | libavcodec 60, libavutil 58, libswscale 7 (`libavcodec-dev`, `libswscale-dev`; rosdep key `ffmpeg`) | `image_transport: ffmpeg`; AV1 needs libavcodec built with `libdav1d` |
 | Compiler / CMake | GCC 13.3, CMake ≥ 3.14 (3.28 used) | C++17 |
 
 Without CUDA or TensorRT, CMake prints a warning and skips the package. A TensorRT engine is tied to
@@ -88,6 +89,14 @@ source install/setup.bash
 ros2 launch autoware_meteor meteor.launch.xml model_path:=$PWD/../../models/meteor2
 ```
 
+FFMPEGPacket camera topics (`/sensing/camera/cameraX/image_raw/compressed`, raw distorted images):
+
+```bash
+ros2 launch autoware_meteor meteor.launch.xml model_path:=$PWD/../../models/meteor2 \
+  image_transport:=ffmpeg undistort:=true \
+  topics_param_path:=$(ros2 pkg prefix autoware_meteor)/share/autoware_meteor/config/meteor_topics_ffmpeg.param.yaml
+```
+
 v157: pass a `param_path` with `engine_path` = the v157 engine, `use_lidar: true`,
 `skip_outputs: [lane_logit, depth]`; its bags (`data/bags/<root>`) carry only `VelocityReport`, so also
 `velocity_topic_type: velocity_report` and `input.velocity_topic: /vehicle/status/velocity_status`.
@@ -101,7 +110,13 @@ v157: pass a `param_path` with `engine_path` = the v157 engine, `use_lidar: true
 | `output/ego_trajectory` | `~/output/ego_trajectory` | remap |
 | `output/control_cmd` | `~/output/control_cmd` | remap |
 | `output/twist_cmd` | `~/output/twist_cmd` | remap |
-| `use_container` / `container_name` | `false` / `meteor_container` | load into an existing component container |
+| `output/trajectories` | `~/output/trajectories` | remap |
+| `trajectory_pose_source` | `odometry` | overrides the parameter of the same name |
+| `trajectory_global_frame` | `map` | overrides the parameter of the same name |
+| `num_output_trajectories` | `3` | overrides the parameter of the same name |
+| `image_transport` | `raw` | `raw`, `compressed` or `ffmpeg`; overrides the parameter of the same name |
+| `undistort` | `false` | overrides the parameter of the same name |
+| `use_container` / `container_name` | `false` / `meteor_container` | load into an existing component container (with `image_transport: ffmpeg` use `component_container_mt`: a single-threaded container decodes the cameras one after another) |
 | `log_level` | `info` | |
 
 ## Upgrading from METEOR v157 (2026-12-03)
@@ -136,9 +151,10 @@ node refuses to start.
 
 | Parameter | Default topic | Type |
 |---|---|---|
-| `input.image_topics[i]` | `/sensing/camera/camera{i}/image_rect_color` | `sensor_msgs/Image` (via `image_transport`) |
+| `input.image_topics[i]` | `/sensing/camera/camera{i}/image_rect_color` | `sensor_msgs/Image` (via `image_transport`), or `ffmpeg_image_transport_msgs/FFMPEGPacket` with `image_transport: ffmpeg` (`config/meteor_topics_ffmpeg.param.yaml`: `/sensing/camera/camera{i}/image_raw/compressed`) |
 | `input.camera_info_topics[i]` | `/sensing/camera/camera{i}/camera_info` | `sensor_msgs/CameraInfo` |
 | `input.velocity_topic` | `/localization/kinematic_state` | `nav_msgs/Odometry` or `autoware_vehicle_msgs/VelocityReport` (`velocity_topic_type`) |
+| `input.absent_cameras` | none (`[]`) | slot indices with no camera on this rig (not the anchor): their topics are ignored, the slot gets an image that normalises to 0 (uint8 124, 116, 104) and the `K` / `T_cam_ego` of a stand-in slot (training `_CAM_FALLBACK`: 7→3, 6→0, 3→4, 0→6, else the first present slot), its `camera{i}/*` outputs stay silent. Example: `[3, 6, 7]` for a 5-camera rig |
 | `input.pointcloud_topic` | `/sensing/lidar/concatenated/pointcloud` | `sensor_msgs/PointCloud2` (only if `use_lidar` and the engine has `lidar_bev`) |
 | TF | `base_link` → each `CameraInfo.header.frame_id`, and → the cloud frame | `/tf`, `/tf_static` |
 
@@ -148,9 +164,21 @@ Camera slot order (fixed by training): 0 `CAM_FRONT_WIDE`, 1 `CAM_FRONT_LEFT`, 2
 ### Supported input formats
 
 - **Images**: any encoding `cv_bridge` converts to `rgb8` (`rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`, ...).
-  Transport `raw` or `compressed` (`image_transport` parameter). Images must be rectified. Any size:
+  Transport `raw` or `compressed` (`image_transport` parameter). Any size:
   resized to the engine input (METEOR2 1152×648, v157 768×432) with `INTER_AREA` when shrinking, else
   `INTER_CUBIC` (as the training loader); `K` is scaled to match (from `CameraInfo.p` if set, else `k`).
+- **FFMPEGPacket** (`image_transport: ffmpeg`): the packet topic is subscribed directly (no
+  `ffmpeg_image_transport` plugin needed). One libavcodec decoder per camera, fed every packet in order in
+  that camera's callback group (the executable runs a `MultiThreadedExecutor`, so cameras decode in
+  parallel); packets before the first keyframe, or after a decode error until the next keyframe, are
+  skipped. Codec = first token of `encoding` (`av1` → `libdav1d`, else the libav decoder of that name, e.g.
+  `h264`, `hevc`). Output RGB with the colour matrix / range the stream signals (unspecified: BT.601 limited).
+  The image stamp is the packet stamp. AV1 2880×1860 costs ~34 ms per frame and camera (4 threads).
+- **Undistortion** (`undistort: true`, any transport): each image is resized to the engine input, then
+  remapped with its `CameraInfo` (`distortion_model` `plumb_bob` / `rational_polynomial` → OpenCV
+  radial-tangential, `equidistant` → OpenCV fisheye; `D`, `K` scaled to the engine input), new camera
+  matrix = `K`. The network gets `K` (`P` is ignored). Maps are built once per camera. With
+  `undistort: false` the images must already be rectified.
 - **Calibration**: `T_cam_ego` = TF `lookupTransform(camera_frame, base_link)`, looked up once per camera.
 - **Ego speed**: `Odometry.twist.twist.linear.x` or `VelocityReport.longitudinal_velocity`, m/s; must be
   newer than `max_velocity_age`, else the frame is skipped.
@@ -166,8 +194,11 @@ accel −0.09 m/s², 6 s path ≤ 0.35 m vs the pose-based history). Rows withou
   ahead/behind, ±50 m lateral), z clipped to [−1, 4] m: log1p(count), max z, mean z, occupancy. The cloud
   is used if its stamp is within `max_lidar_time_diff` of the camera set; otherwise the node runs
   camera-only.
-- **Sync**: inference is triggered by camera `anchor_camera_id` (pick the camera that arrives last).
-  The set is rejected if the camera stamps span more than `max_camera_time_diff`. One frame is
+- **Sync**: the last 3 images of every camera are kept. For each new `anchor_camera_id` stamp, inference
+  is triggered once, as soon as every present camera (not in `input.absent_cameras`) holds an image whose stamps span at most
+  `max_camera_time_diff` with it (on whichever camera completes the set: any arrival order, up to 2
+  frames of arrival jitter). An anchor image that leaves the history unmatched logs "no camera set within
+  max_camera_time_diff". An anchor stamp going back (bag replayed or looped) resets the sync. One set is
   pending at most; older ones are dropped (`~/debug/dropped_frames`).
 
 ## Outputs
@@ -185,6 +216,7 @@ subscriber.
 | `~/output/ego_command` | `autoware_internal_debug_msgs/Float32MultiArrayStamped` | `[steer_rad, accel_mps2, brake_prob, mode, p_mode0, p_mode1, p_mode2]` (names in `layout.dim[0].label`) |
 | `~/output/control_cmd` | `autoware_control_msgs/Control` | same command for Autoware control: `lateral.steering_tire_angle` = steer (rad, left +), `longitudinal.acceleration` = accel (m/s², negative = braking), `longitudinal.velocity` = mean speed of the selected plan over its first 0.5 s; rotation rate / jerk undefined. Brake probability only on `ego_command` |
 | `~/output/twist_cmd` | `geometry_msgs/Twist` (unstamped) | `linear.x` = same velocity as `control_cmd`, `angular.z` = velocity × curvature of the arc from the origin (tangent to +x) through the plan's first waypoint, `2y/(x²+y²)` (rad/s, no wheelbase needed) |
+| `~/output/trajectories` | `autoware_internal_planning_msgs/CandidateTrajectories` | the `num_output_trajectories` ego plan modes with the highest mode logits, best first (raw logits, no hysteresis; METEOR2 13 points over 6 s, v157 7 points over 3 s) as in `ego_trajectory`, moved into a global frame with the ego pose at the camera stamp: `trajectory_pose_source: odometry` (default) interpolates the Odometry pose (Odometry header frame, z = latest Odometry z); `tf` looks up `trajectory_global_frame` ← `base_frame`. `acceleration_mps2` = forward difference of the speed, last point 0. Follows `autoware_ml_planner`: one random `generator_id` per node instance on every candidate, one `generator_info` per candidate named `METEOR_mode_<i>`; `turn_indicators_command` = `NO_COMMAND`. The selected mode is in `ego_command`. With `odometry` the topic needs `velocity_topic_type: odometry` (with `velocity_report` the pose is dead-reckoned, not map: the topic is not created). A frame is skipped with a warning when there is no Odometry sample within `max_velocity_age` of the camera stamp, or when the TF lookup fails |
 | `~/output/traffic_light` | `tier4_perception_msgs/TrafficLightArray` | ego-relevant light: one CAR light, `traffic_light_id` 0 (no map id), one CIRCLE / SOLID_ON element, color GREEN / AMBER / RED, confidence = softmax prob; empty `signals` when the network says "no light" |
 | `~/output/lane_map` | `nav_msgs/OccupancyGrid` | BEV class id per 0.2 m cell (800×500, origin (−80, −50)): 0 background, 1 road, 2 sidewalk, 3 crosswalk, 4 laneline, 5 stopline, 6 road_edge, 7 marking, 8 parking |
 | `~/output/risk_map` | `nav_msgs/OccupancyGrid` | area risk 0..100 (sigmoid × 100), 0.4 m cells |
@@ -195,7 +227,7 @@ subscriber.
 | `~/debug/processing_time_ms` | `autoware_internal_debug_msgs/Float64Stamped` | preprocess + inference + publish |
 | `~/debug/pipeline_latency_ms` | same | now − camera stamp |
 | `~/debug/dropped_frames` | same | camera sets dropped so far |
-| `~/debug/stage_time_ms` | `Float32MultiArrayStamped` | `[preprocess, infer, publish, total]` (infer = wall time of `MeteorRT::infer`: H2D + engine + D2H) |
+| `~/debug/stage_time_ms` | `Float32MultiArrayStamped` | `[preprocess, infer, publish, total]` (infer = wall time of `MeteorRT::infer`: H2D + engine + D2H). `ffmpeg` transport: the per-camera AV1 / H.264 decode runs in the subscription callbacks and is not included |
 
 ## Parameters
 
@@ -207,11 +239,15 @@ subscriber.
 | `plugin_paths` | `[]` | shared libraries loaded before deserialising (e.g. the optional lift plugin) |
 | `use_cuda_graph` | `false` | needs an engine built with `--max-aux-streams 0` |
 | `gpu_id` | `0` | |
-| `image_transport` | `raw` | or `compressed` |
-| `anchor_camera_id` | `0` | slot that triggers inference |
+| `image_transport` | `raw` | `raw`, `compressed` (image_transport plugins) or `ffmpeg` (FFMPEGPacket, decoded in the node) |
+| `undistort` | `false` | undistort each image with its `CameraInfo` (`D`, `K`); the network gets `K` |
+| `anchor_camera_id` | `0` | slot whose stamps define the camera sets (output stamp) |
 | `max_camera_time_diff` | `0.05` s | camera set sync tolerance |
 | `velocity_topic_type` | `odometry` | or `velocity_report` |
 | `max_velocity_age` | `0.5` s | |
+| `trajectory_pose_source` | `odometry` | ego pose for `trajectories`: `odometry` (Odometry history; needs `velocity_topic_type: odometry`; frame = Odometry header frame) or `tf` (`lookupTransform(trajectory_global_frame, base_frame)` at the camera stamp, 50 ms timeout, full 3D) |
+| `trajectory_global_frame` | `map` | `trajectories` frame with `tf` |
+| `num_output_trajectories` | `1` | `trajectories`: number of ego modes (1..3), highest mode logit first; `1` = always the most confident mode. `generator_name` keeps the model mode index (`METEOR_mode_<i>`) |
 | `use_lidar` | `false` | v157 LiDAR engine only; ignored (warning) if the engine has no `lidar_bev` |
 | `max_lidar_time_diff` | `0.1` s | |
 | `base_frame` | `base_link` | |
@@ -302,10 +338,11 @@ the anchor and frames were dropped).
 ros2 launch autoware_meteor meteor.launch.xml model_path:=$PWD/models/meteor2 &
 ros2 bag record -a -s mcap -o data/bags_meteor2/meteor2_arterial_day_all --exclude-regex '^/rosout$|^/parameter_events$' &
 ros2 bag play data/bags_meteor2/arterial_day --delay 2
-# then stop the recorder and the node with SIGTERM (SIGINT is ignored when backgrounded from a script)
+# then stop the recorder with SIGTERM; SIGTERM to a backgrounded launch leaves the node running:
+# also SIGINT the node itself (pgrep -f lib/autoware_meteor/autoware_meteor_node)
 ```
 
-`data/bags_meteor2/meteor2_<root>_all` (METEOR2, 6 scenes, re-recorded 2026-12-04 with the cloud, 2.1–2.5 GiB each) and `data/bags/<root>_meteor_all`
+`data/bags_meteor2/meteor2_<root>_all` (METEOR2, 6 scenes, re-recorded 2026-12-10 with the cloud and `trajectories`, 2.0–2.5 GiB each) and `data/bags/<root>_meteor_all`
 (v157 + LiDAR) were made this way.
 
 ## Limitations
@@ -318,4 +355,13 @@ ros2 bag play data/bags_meteor2/arterial_day --delay 2
   Behaviour of the ego path during the first 4.5 s (partial history) is not characterised by the model card.
 - The test bags' `Odometry` is the scene pose at 5 Hz; a real localization runs at a higher rate (handled,
   the history interpolates) but was not tested.
+- `trajectories` with `trajectory_pose_source: tf` was only tested with a synthetic static `map` → `base_link` (no localization TF in the bags).
+- `trajectories`: if Odometry lags the cameras, the last pose is held (up to `max_velocity_age`), which offsets the
+  candidates by speed × lag. The test bags' Odometry shares the camera stamps, so this is untested.
 - Not tested: an engine with N ≠ 8 cameras, `compressed` transport, real (non-synthesized) LiDAR, INT8 / Orin.
+- `image_transport: ffmpeg` + `undistort` were tested on two AV1 ioniq5 bags: 2026-12-15 with dummy TFs, and
+  2026-12-16 with the recorded `tf_static` (541 output sets in 60 s, model speed follows Odometry). The
+  cameraX → slot mapping in `meteor_topics_ffmpeg.param.yaml` is derived from the TF yaw and the FOV, not
+  confirmed; the rig has no 98° cameras and no rear-centre camera, so 3D / BEV accuracy is unverified. Whether
+  METEOR2 was trained on undistorted images of this rig is not verified. H.264 / HEVC streams are covered
+  only by the codec lookup (unit test uses MPEG-4). No hardware (NVDEC) decoding.

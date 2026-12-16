@@ -1,0 +1,46 @@
+# Input topics for image_transport ffmpeg: ffmpeg_image_transport_msgs/FFMPEGPacket topics
+# /sensing/camera/cameraX/image_raw/compressed (raw, distorted images: launch with undistort:=true).
+# Launch: ros2 launch autoware_meteor meteor.launch.xml image_transport:=ffmpeg undistort:=true \
+#   topics_param_path:=$(ros2 pkg prefix autoware_meteor)/share/autoware_meteor/config/meteor_topics_ffmpeg.param.yaml
+# ioniq5 (vehicle b2138d02) mapping, derived 2026-12-16 from the bag tf_static (yaw) and camera_info (FOV);
+# not confirmed by the rig owner. The rig has no 98 deg cameras and no rear-centre camera:
+#   slot0 camera1 (yaw 0, 88 deg)   slot1 camera5 (+60, 87)   slot2 camera6 (-59, 87)
+#   slot3 camera10 (-159, 57)       slot4 camera7 (+155, 87)  slot5 camera8 (-155, 88)
+#   slot6 camera2 (yaw 1, 30 deg)   slot7 camera9 (+160, 57)
+# Unused: camera0 (front 57 deg), camera3 (+51, 57), camera4 (-49, 57).
+# Input topics. Array index = engine camera slot, in training order:
+#   0 CAM_FRONT_WIDE, 1 CAM_FRONT_LEFT, 2 CAM_FRONT_RIGHT, 3 CAM_BACK_WIDE,
+#   4 CAM_BACK_LEFT, 5 CAM_BACK_RIGHT, 6 CAM_FRONT_NARROW, 7 CAM_BACK_NARROW
+# Both arrays must have exactly as many entries as the engine has cameras
+# (imgs dim 1); the node refuses to start otherwise. For an engine with fewer
+# cameras, list only the first N slots.
+/**:
+  ros__parameters:
+    input:
+      image_topics:
+        - /sensing/camera/camera1/image_raw/compressed
+        - /sensing/camera/camera5/image_raw/compressed
+        - /sensing/camera/camera6/image_raw/compressed
+        - /sensing/camera/camera10/image_raw/compressed
+        - /sensing/camera/camera7/image_raw/compressed
+        - /sensing/camera/camera8/image_raw/compressed
+        - /sensing/camera/camera2/image_raw/compressed
+        - /sensing/camera/camera9/image_raw/compressed
+      camera_info_topics:
+        - /sensing/camera/camera1/camera_info
+        - /sensing/camera/camera5/camera_info
+        - /sensing/camera/camera6/camera_info
+        - /sensing/camera/camera10/camera_info
+        - /sensing/camera/camera7/camera_info
+        - /sensing/camera/camera8/camera_info
+        - /sensing/camera/camera2/camera_info
+        - /sensing/camera/camera9/camera_info
+      pointcloud_topic: /sensing/lidar/concatenated/pointcloud  # single cloud; used only if use_lidar
+      # ego speed + ego-motion history (METEOR2 ego_hist / acc); type set by velocity_topic_type.
+      # VelocityReport alternative: /vehicle/status/velocity_status (history dead-reckoned from heading_rate)
+      # Optional: engine slots with no camera on this rig (not the anchor). Each gets an image that
+      # normalises to 0 and a stand-in slot's K / T_cam_ego, as training does for absent cameras; its
+      # topics are ignored and its camera{i}/* outputs stay silent. Default: none. ioniq5 5-camera
+      # test (camera1, 5, 6, 7, 8 only): [3, 6, 7]
+      # absent_cameras: [3, 6, 7]
+      velocity_topic: /localization/kinematic_state

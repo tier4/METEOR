@@ -196,3 +196,33 @@ TEST(MeteorUtils, ArgmaxAndExpectedDepth)
   autoware::meteor::expected_depth(lg.data(), 64, 1, bins.data(), &d);
   EXPECT_NEAR(d, bins[10], 1e-4);
 }
+
+TEST(MeteorUtils, EgoPoseAt)
+{
+  const std::vector<autoware::meteor::EgoSample> s = {
+    {1.0, 0.0, 0.0, 3.0, 2.0}, {2.0, 10.0, 4.0, -3.0, 4.0}};
+  const auto m = autoware::meteor::ego_pose_at(s, 1.25);
+  EXPECT_NEAR(m.x, 2.5, 1e-9);
+  EXPECT_NEAR(m.y, 1.0, 1e-9);
+  EXPECT_NEAR(m.v, 2.5, 1e-9);
+  // yaw along the shorter arc across +-pi: 3 -> -3 (+0.283 rad), a quarter of the way
+  EXPECT_NEAR(m.yaw, 3.0 + 0.25 * (2 * M_PI - 6.0), 1e-9);
+  EXPECT_EQ(autoware::meteor::ego_pose_at(s, 0.5).x, 0.0);   // before the first sample: clamped
+  EXPECT_EQ(autoware::meteor::ego_pose_at(s, 9.0).x, 10.0);  // after the last: held
+}
+
+TEST(MeteorUtils, MatchCameraSet)
+{
+  using autoware::meteor::match_camera_set;
+  // camera 1 already holds frame 0.3 (arrived early) while camera 2 still has 0.1 and 0.2
+  const std::vector<std::vector<double>> s = {{0.1, 0.2, 0.3}, {0.2, 0.3, 0.1}, {0.1, 0.2}};
+  auto p = match_camera_set(s, 0, 0.0, 0.05);
+  ASSERT_EQ(p.size(), 3u);  // newest anchor 0.3 has no camera-2 partner: falls back to 0.2
+  EXPECT_EQ(p[0], 1u);
+  EXPECT_EQ(p[1], 0u);
+  EXPECT_EQ(p[2], 1u);
+  EXPECT_TRUE(match_camera_set(s, 0, 0.2, 0.05).empty());  // 0.2 already used, 0.3 incomplete
+  EXPECT_TRUE(match_camera_set({{0.1}, {}}, 0, 0.0, 0.05).empty());  // a camera with no image
+  EXPECT_EQ(match_camera_set({{0.1}, {0.13}}, 0, 0.0, 0.05).size(), 2u);
+  EXPECT_TRUE(match_camera_set({{0.1}, {0.16}}, 0, 0.0, 0.05).empty());  // skew 0.06 > tol
+}

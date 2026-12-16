@@ -29,6 +29,13 @@ std::array<float, 9> scale_intrinsics(
 // (log1p count, max z, mean z, occupancy), z clipped to [-1, 4]. `out` is overwritten.
 void raster_lidar_bev(const std::vector<std::array<float, 3>> & pts, float * out);
 
+// Camera set matching. stamps[c] = stamps [s] of the images held for camera c (any order). Tries the
+// anchor camera's stamps newer than `after`, newest first; picks for every camera the image closest to
+// that anchor stamp and accepts the set when max - min of the picked stamps <= tol. Returns the picked
+// index per camera (index into stamps[c]), or an empty vector when no anchor stamp gives such a set.
+std::vector<size_t> match_camera_set(
+  const std::vector<std::vector<double>> & stamps, size_t anchor, double after, double tol);
+
 // Ego plan mode: argmax of the 3 logits with `hysteresis` added to `prev_mode` (render.cpp).
 int select_ego_mode(const float * logits, int n_modes, int prev_mode, float hysteresis);
 
@@ -84,6 +91,10 @@ struct EgoSample
 {
   double t, x, y, yaw, v;
 };
+
+// pose / speed at time t, linear in t between samples (yaw along the shorter arc); clamped to the
+// first / last sample outside [s.front().t, s.back().t]. `s` must be non-empty and ascending in t.
+EgoSample ego_pose_at(const std::vector<EgoSample> & s, double t);
 
 // bevlane/dataset.py rmap_inputs "hist" (METEOR2 input ego_hist [32]): poses at t - 0.5 k, k = 0..9,
 // linearly interpolated from `s` (ascending t); row k (newest first) = (speed / 10, long. accel / 3,
