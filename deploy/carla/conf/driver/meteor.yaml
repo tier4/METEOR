@@ -1,0 +1,45 @@
+# @package _global_
+#
+# METEOR2 driving the ego (uv run scenario --config-dir conf driver=meteor ...).
+#
+# Cameras: the 8-camera rig METEOR2 was trained on, from the calibration of a published demo scene
+# (AutowareFoundation/meteor-demo-scenes, valday, manifest.json). Mounts are relative to the CARLA actor
+# origin: the calibration's x (from the rear axle) less the 1.63 m the rear axle lies behind it.
+# The training images are 16:9 with non-square pixels (fx / fy = 1.15). CARLA renders square pixels, so the
+# images are rendered taller at the same field of view and the policy resizes them to 1152 x 648.
+defaults:
+  - default
+  - _self_
+
+ego:
+  vehicle_type: vehicle.mini.cooper
+  entity: carla_driver
+
+driver:
+  policy: meteor_carla:MeteorPolicy
+  policy_settings: null       # a YAML file of MeteorPolicy's arguments, e.g. settings/record.yaml
+  transport: direct           # same process: no JPEG round trip through a socket
+  policy_timestep_s: 0.1
+  # METEOR2 reads 4.5 s of ego motion, and rows without history are zeros. The run-up drives back along the lane at
+  # the entry speed: 4.5 s at 40 km/h is 50 m, which in the Kashiwanoha cases starts before the previous junction and
+  # puts a sharp turn at 40 km/h into the history. 2.0 s (22 m) stays on the straight.
+  warmup_s: 2.0
+  image_quality: 95
+  map_dir: false              # METEOR2 reads no HD map, and gets no traffic-light ground truth
+  cameras:
+    - {logical_id: CAM_FRONT_WIDE, image_width: 1152, image_height: 744, fov: 97.73, fps: 10.0,
+       position_x: -0.563, position_y: -0.249, position_z: 1.872, roll: -0.28, pitch: 1.19, yaw: -0.26}
+    - {logical_id: CAM_FRONT_LEFT, image_width: 1152, image_height: 744, fov: 97.73, fps: 10.0,
+       position_x: -0.766, position_y: -0.687, position_z: 1.918, roll: -0.95, pitch: -25.21, yaw: -61.04}
+    - {logical_id: CAM_FRONT_RIGHT, image_width: 1152, image_height: 744, fov: 97.73, fps: 10.0,
+       position_x: -0.817, position_y: 0.215, position_z: 1.985, roll: 0.20, pitch: -23.99, yaw: 62.65}
+    - {logical_id: CAM_BACK_WIDE, image_width: 1152, image_height: 744, fov: 97.73, fps: 10.0,
+       position_x: -1.383, position_y: -0.359, position_z: 1.919, roll: -0.28, pitch: -1.35, yaw: 179.55}
+    - {logical_id: CAM_BACK_LEFT, image_width: 1152, image_height: 744, fov: 97.73, fps: 10.0,
+       position_x: -1.005, position_y: -0.675, position_z: 1.932, roll: -1.25, pitch: -27.01, yaw: -118.26}
+    - {logical_id: CAM_BACK_RIGHT, image_width: 1152, image_height: 744, fov: 97.73, fps: 10.0,
+       position_x: -1.077, position_y: 0.214, position_z: 1.978, roll: 1.88, pitch: -25.79, yaw: 118.24}
+    - {logical_id: CAM_FRONT_NARROW, image_width: 1152, image_height: 738, fov: 30.37, fps: 10.0,
+       position_x: -0.424, position_y: -0.294, position_z: 1.862, roll: -0.23, pitch: 1.15, yaw: -0.52}
+    - {logical_id: CAM_BACK_NARROW, image_width: 1152, image_height: 742, fov: 30.42, fps: 10.0,
+       position_x: -1.624, position_y: -0.294, position_z: 1.883, roll: -0.31, pitch: -2.47, yaw: -179.57}

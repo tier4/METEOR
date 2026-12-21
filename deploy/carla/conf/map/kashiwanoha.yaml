@@ -1,0 +1,9 @@
+# @package _global_
+#
+# Kashiwanoha Campus area (Kashiwa, Japan; left-hand traffic): a CARLA 1.0 content pack of
+# https://huggingface.co/datasets/AutowareFoundation/carla-ue5-maps
+# The run downloads it, reads its Lanelet2 map and OpenDRIVE, and mounts it on the server.
+map:
+  name: KashiwanohaTwin
+  pack: hf:AutowareFoundation/carla-ue5-maps/KashiwanohaPack@1.0.0
+  no_3d_model_lanelet_ids: []
