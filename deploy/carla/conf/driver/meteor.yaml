@@ -20,7 +20,10 @@ driver:
   policy_settings: null       # a YAML file of MeteorPolicy's arguments, e.g. settings/record.yaml
   transport: direct           # same process: no JPEG round trip through a socket
   policy_timestep_s: 0.1
-  warmup_s: 4.5               # METEOR2 reads 4.5 s of ego motion (8 rows of 0.5 s and one more for the acceleration)
+  # METEOR2 reads 4.5 s of ego motion, and rows without history are zeros. The run-up drives back along the lane at
+  # the entry speed: 4.5 s at 40 km/h is 50 m, which in the Kashiwanoha cases starts before the previous junction and
+  # puts a sharp turn at 40 km/h into the history. 2.0 s (22 m) stays on the straight.
+  warmup_s: 2.0
   image_quality: 95
   map_dir: false              # METEOR2 reads no HD map, and gets no traffic-light ground truth
   cameras:
