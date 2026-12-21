@@ -15,16 +15,23 @@ policy gets no map and no ground truth. A result is the network's own (and the f
 
 ## Setup
 
-Linux x86_64, [uv](https://docs.astral.sh/uv/), an NVIDIA GPU, a **CARLA 1.0** package (0.10 is refused).
+Linux x86_64, [uv](https://docs.astral.sh/uv/), an NVIDIA GPU, **CARLA 1.0** (0.10 is refused).
 
 ```bash
 cd deploy/carla
 uv sync
-export CARLA_EXECUTABLE=/path/to/Carla-1.0-Linux-Shipping/CarlaUnreal.sh
+uv run scenario-setup --auto     # once: downloads the CARLA that matches typesafe-carla
 ```
 
-`uv run scenario-setup` downloads CARLA into `~/.autoware_carla_scenario/bin/carla`, and replaces the one that is
-there. The model (82 MB) is downloaded from Hugging Face on the first run.
+CARLA (14 GB to download, 15 GB unpacked) goes into `~/.autoware_carla_scenario/bin/carla`, where the run finds it,
+and replaces the one that is there. To keep that one, install next to it and name the new one:
+
+```bash
+uv run scenario-setup --auto --dir ~/.autoware_carla_scenario/bin/carla-1.0
+export CARLA_EXECUTABLE=~/.autoware_carla_scenario/bin/carla-1.0/CarlaUnreal.sh
+```
+
+The model (82 MB) is downloaded from Hugging Face on the first run.
 
 ## Run
 
